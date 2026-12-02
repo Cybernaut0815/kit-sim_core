@@ -5,46 +5,80 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_STANDARD 17)
 # Own knob, not CMAKE_CUDA_ARCHITECTURES: project() (ours, or the server's before add_subdirectory) already cached nvcc's 52.
-set(DAYLIGHT_CUDA_ARCHITECTURES "75-real;75-virtual" CACHE STRING "CUDA_ARCHITECTURES of src/gpu.cu (the OptiX-IR stays compute_75)")
+set(DAYLIGHT_CUDA_ARCHITECTURES "75-real;75-virtual" CACHE STRING "CUDA_ARCHITECTURES of the CUDA sources (the OptiX-IR stays compute_75)")
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 
 find_package(CUDAToolkit 12.6 REQUIRED)
 
-# OptiX headers from the installed SDK (NVIDIA proprietary, never committed or fetched).
-set(OPTIX_INSTALL_DIR "C:/ProgramData/NVIDIA Corporation/OptiX SDK 9.0.0" CACHE PATH "OptiX SDK root (contains include/optix.h)")
-set(OPTIX_INCLUDE "${OPTIX_INSTALL_DIR}/include")
-if(NOT EXISTS "${OPTIX_INCLUDE}/optix.h")
-  message(FATAL_ERROR "optix.h not found under ${OPTIX_INCLUDE}; set OPTIX_INSTALL_DIR")
+# Ray tracing backends: the CUDA BVH (src/bvh.cpp, src/trace_cuda.cu) is always built; OptiX beside it when its headers
+# are here (AUTO), required (ON) or left out (OFF). At run time DAYLIGHT_BACKEND=auto|optix|cuda picks one (gpu.cu).
+# OptiX headers come from the installed SDK or an OptiX headers checkout (NVIDIA proprietary, never committed).
+set(DAYLIGHT_OPTIX AUTO CACHE STRING "OptiX backend: AUTO (when optix.h is found), ON or OFF")
+set_property(CACHE DAYLIGHT_OPTIX PROPERTY STRINGS AUTO ON OFF)
+if(DEFINED ENV{OptiX_INSTALL_DIR})
+  set(OPTIX_DEFAULT "$ENV{OptiX_INSTALL_DIR}")
+elseif(WIN32)
+  set(OPTIX_DEFAULT "C:/ProgramData/NVIDIA Corporation/OptiX SDK 9.0.0")
+else()
+  set(OPTIX_DEFAULT "/usr/local/optix")
 endif()
+set(OPTIX_INSTALL_DIR "${OPTIX_DEFAULT}" CACHE PATH "OptiX SDK root (contains include/optix.h)")
+set(OPTIX_INCLUDE "${OPTIX_INSTALL_DIR}/include")
+if(DAYLIGHT_OPTIX STREQUAL "OFF")
+  set(WITH_OPTIX OFF)
+elseif(EXISTS "${OPTIX_INCLUDE}/optix.h")
+  set(WITH_OPTIX ON)
+elseif(DAYLIGHT_OPTIX STREQUAL "ON")
+  message(FATAL_ERROR "optix.h not found under ${OPTIX_INCLUDE}; set OPTIX_INSTALL_DIR, or DAYLIGHT_OPTIX=AUTO / OFF")
+else()
+  set(WITH_OPTIX OFF)
+endif()
+message(STATUS "Ray tracing backends: CUDA BVH, OptiX ${WITH_OPTIX}")
 
 # earcut.hpp (ISC): n-gon triangulation.
 include(FetchContent)
 FetchContent_Declare(earcut GIT_REPOSITORY https://github.com/mapbox/earcut.hpp GIT_TAG v2.2.4 GIT_SHALLOW TRUE SOURCE_SUBDIR include)
 FetchContent_MakeAvailable(earcut)
 
-# OptiX device program -> OptiX-IR -> embedded byte array. Only place with --use_fast_math: the OptiX programs
-# (visibility, transmittance, reflected-light paths, views' directions and plane distances; division and sqrt within
-# ~2 ulp, denormals flushed).
+# The device programs (src/trace_dev.cu): OptiX device program -> OptiX-IR -> embedded byte array, and the same source as
+# CUDA kernels (src/trace_cuda.cu). Only places with --use_fast_math: visibility, transmittance, reflected-light paths,
+# views' directions and plane distances (division and sqrt within ~2 ulp, denormals flushed); the CUDA intersector
+# rounds what must be exact per operation.
 set(GEN "${CMAKE_CURRENT_BINARY_DIR}/gen")
-file(MAKE_DIRECTORY "${GEN}")
-add_custom_command(OUTPUT "${GEN}/trace.optixir"
-  COMMAND "${CMAKE_CUDA_COMPILER}" -optix-ir -arch=compute_75 --use_fast_math -m64 -std=c++17
-          -ccbin "${CMAKE_CXX_COMPILER}" -I "${OPTIX_INCLUDE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/src"
-          "${CMAKE_CURRENT_SOURCE_DIR}/src/trace_dev.cu" -o "${GEN}/trace.optixir"
-  DEPENDS src/trace_dev.cu src/params.h src/glass.h
-  COMMENT "nvcc -optix-ir trace_dev.cu" VERBATIM)
-add_custom_command(OUTPUT "${GEN}/trace_optixir.h"
-  COMMAND "${CMAKE_COMMAND}" -DIN=${GEN}/trace.optixir -DOUT=${GEN}/trace_optixir.h -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed.cmake"
-  DEPENDS "${GEN}/trace.optixir" cmake/embed.cmake
-  COMMENT "embed trace.optixir" VERBATIM)
+set(CORE_SRC src/mesh.cpp src/sky.cpp src/solar.cpp src/run.cpp src/views.cpp src/cli.cpp src/gpu.cu src/trace_cuda.cu src/bvh.cpp)
+if(WITH_OPTIX)
+  file(MAKE_DIRECTORY "${GEN}")
+  add_custom_command(OUTPUT "${GEN}/trace.optixir"
+    COMMAND "${CMAKE_CUDA_COMPILER}" -optix-ir -arch=compute_75 --use_fast_math -m64 -std=c++17
+            -ccbin "${CMAKE_CXX_COMPILER}" -I "${OPTIX_INCLUDE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/src"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/trace_dev.cu" -o "${GEN}/trace.optixir"
+    DEPENDS src/trace_dev.cu src/params.h src/glass.h
+    COMMENT "nvcc -optix-ir trace_dev.cu" VERBATIM)
+  add_custom_command(OUTPUT "${GEN}/trace_optixir.h"
+    COMMAND "${CMAKE_COMMAND}" -DIN=${GEN}/trace.optixir -DOUT=${GEN}/trace_optixir.h -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed.cmake"
+    DEPENDS "${GEN}/trace.optixir" cmake/embed.cmake
+    COMMENT "embed trace.optixir" VERBATIM)
+  list(APPEND CORE_SRC "${GEN}/trace_optixir.h")
+endif()
+set_source_files_properties(src/trace_cuda.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+# tinybvh's SAH builder needs AVX2 + FMA (x86-64 since 2013); the rest of the core keeps the baseline ISA.
+if(MSVC)
+  set_source_files_properties(src/bvh.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
+  set_source_files_properties(src/bvh.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+endif()
 
 set(CXX_WARN /W4 /WX /permissive- /fp:precise /utf-8 /EHsc)
 
-add_library(daylightcore STATIC src/mesh.cpp src/sky.cpp src/solar.cpp src/run.cpp src/views.cpp src/cli.cpp src/gpu.cu "${GEN}/trace_optixir.h")
+add_library(daylightcore STATIC ${CORE_SRC})
 set_target_properties(daylightcore PROPERTIES CUDA_ARCHITECTURES "${DAYLIGHT_CUDA_ARCHITECTURES}")
-target_include_directories(daylightcore PUBLIC src PRIVATE "${OPTIX_INCLUDE}" "${earcut_SOURCE_DIR}/include" "${GEN}")
-target_link_libraries(daylightcore PUBLIC CUDA::cudart_static)
-target_compile_definitions(daylightcore PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_include_directories(daylightcore PUBLIC src PRIVATE "${earcut_SOURCE_DIR}/include" third_party/tinybvh)
+if(WITH_OPTIX)
+  target_include_directories(daylightcore PRIVATE "${OPTIX_INCLUDE}" "${GEN}")
+endif()
+find_package(Threads REQUIRED)   # tinybvh's threaded builds
+target_link_libraries(daylightcore PUBLIC CUDA::cudart_static Threads::Threads)
+target_compile_definitions(daylightcore PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS DAYLIGHT_OPTIX=$<BOOL:${WITH_OPTIX}>)
 target_compile_options(daylightcore PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:${CXX_WARN}>
   $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/W3>)   # ponytail: /W3 on the one nvcc host TU, CUDA headers trip /W4 /WX
@@ -81,26 +115,42 @@ target_compile_options(check PRIVATE ${CXX_WARN})
 target_link_options(check PRIVATE /NODEFAULTLIB:libcmt)
 
 enable_testing()
-add_test(NAME check COMMAND check "${CMAKE_CURRENT_SOURCE_DIR}/tests")
-add_test(NAME cli_smoke COMMAND daylight_cli "${CMAKE_CURRENT_SOURCE_DIR}/tests/box.obj" --lat 41.98 --lon -87.92 --tz -6
-         --quantity sunhours --time 06-21T12:00 --out "${CMAKE_CURRENT_BINARY_DIR}/smoke.txt")
-add_test(NAME cli_smoke_npy COMMAND daylight_cli "${CMAKE_CURRENT_SOURCE_DIR}/tests/box.obj" --lat 41.98 --lon -87.92 --tz -6
-         --quantity sunhours --time 06-21T12:00 --out "${CMAKE_CURRENT_BINARY_DIR}/smoke.npy")
-add_test(NAME cli_smoke_clearsky COMMAND daylight_cli "${CMAKE_CURRENT_SOURCE_DIR}/tests/box.obj" --clear-sky --lat 41.98 --lon -87.92
-         --quantity radiation --time 06-21T12:00 --out "${CMAKE_CURRENT_BINARY_DIR}/smoke_cs.txt")
-add_test(NAME views_smoke COMMAND views_cli "${CMAKE_CURRENT_SOURCE_DIR}/tests/box.obj" --target ground=lawn --reach en17037
-         --out "${CMAKE_CURRENT_BINARY_DIR}/views_smoke.txt")
-add_test(NAME views_smoke_npy COMMAND views_cli "${CMAKE_CURRENT_SOURCE_DIR}/tests/box.obj" --fov 360 --offset 1.6 --sides both
-         --dump-rays "${CMAKE_CURRENT_BINARY_DIR}/views_rays.npy" --out "${CMAKE_CURRENT_BINARY_DIR}/views_smoke.npy")
-# The C ABI from plain C through the DLL (a static core here would be tested instead), against the two .npy smokes.
+# The GPU tests, per backend: as built (DAYLIGHT_BACKEND unset: OptiX when it starts, else the CUDA BVH) and, with OptiX
+# built in, again on the CUDA backend (suffix _cuda, outputs in cuda/, and a skip fails them: they must run). One GPU test
+# at a time (RESOURCE_LOCK): check writes scratch files beside its fixtures.
+function(daylight_gpu_tests sfx out)
+  set(T "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+  file(MAKE_DIRECTORY "${out}")
+  add_test(NAME check${sfx} COMMAND check "${T}")
+  add_test(NAME cli_smoke${sfx} COMMAND daylight_cli "${T}/box.obj" --lat 41.98 --lon -87.92 --tz -6
+           --quantity sunhours --time 06-21T12:00 --out "${out}/smoke.txt")
+  add_test(NAME cli_smoke_npy${sfx} COMMAND daylight_cli "${T}/box.obj" --lat 41.98 --lon -87.92 --tz -6
+           --quantity sunhours --time 06-21T12:00 --out "${out}/smoke.npy")
+  add_test(NAME cli_smoke_clearsky${sfx} COMMAND daylight_cli "${T}/box.obj" --clear-sky --lat 41.98 --lon -87.92
+           --quantity radiation --time 06-21T12:00 --out "${out}/smoke_cs.txt")
+  add_test(NAME views_smoke${sfx} COMMAND views_cli "${T}/box.obj" --target ground=lawn --reach en17037
+           --out "${out}/views_smoke.txt")
+  add_test(NAME views_smoke_npy${sfx} COMMAND views_cli "${T}/box.obj" --fov 360 --offset 1.6 --sides both
+           --dump-rays "${out}/views_rays.npy" --out "${out}/views_smoke.npy")
+  # The C ABI from plain C through the DLL (a static core here would be tested instead), against the two .npy smokes.
+  add_test(NAME c_abi${sfx} COMMAND c_abi "${T}" "${out}")
+  set_tests_properties(cli_smoke_npy${sfx} views_smoke_npy${sfx} PROPERTIES FIXTURES_SETUP cli_npy${sfx})
+  set_tests_properties(c_abi${sfx} PROPERTIES FIXTURES_REQUIRED cli_npy${sfx} TIMEOUT 300)
+  set(all check${sfx} cli_smoke${sfx} cli_smoke_npy${sfx} cli_smoke_clearsky${sfx} views_smoke${sfx} views_smoke_npy${sfx} c_abi${sfx})
+  set_tests_properties(${all} PROPERTIES RESOURCE_LOCK gpu)
+  if(sfx)
+    set_tests_properties(${all} PROPERTIES ENVIRONMENT DAYLIGHT_BACKEND=cuda FAIL_REGULAR_EXPRESSION "skip: (no|views)")
+  endif()
+endfunction()
 # Named c_abi.c, not check*.cpp: the glob above would pull it into check.
 add_executable(c_abi tests/c_abi.c)
 target_link_libraries(c_abi PRIVATE daylight_c)
 target_compile_definitions(c_abi PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_compile_options(c_abi PRIVATE /W4 /WX /utf-8)
-add_test(NAME c_abi COMMAND c_abi "${CMAKE_CURRENT_SOURCE_DIR}/tests" "${CMAKE_CURRENT_BINARY_DIR}")
-set_tests_properties(cli_smoke_npy views_smoke_npy PROPERTIES FIXTURES_SETUP cli_npy)
-set_tests_properties(c_abi PROPERTIES FIXTURES_REQUIRED cli_npy TIMEOUT 300)
+daylight_gpu_tests("" "${CMAKE_CURRENT_BINARY_DIR}")
+if(WITH_OPTIX)
+  daylight_gpu_tests(_cuda "${CMAKE_CURRENT_BINARY_DIR}/cuda")
+endif()
 
 # examples/ (docs/cpp.md, docs/c-abi.md), built and run only when this is the top-level project: a host that adds this
 # repo with add_subdirectory (the app server) gets the libraries without them.

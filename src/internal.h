@@ -125,8 +125,13 @@ size_t make_sensors_into(const SimulationMesh& m, const RunOptions& opt, bool la
 
 // ------------------------------------------------------------------ gpu.cu
 struct Gpu;
-Gpu* gpu_init(std::string& err);
+// The ray tracing backend is chosen here, once per Gpu: backend (null: the environment's DAYLIGHT_BACKEND, unset = auto)
+// auto = OptiX when it starts (optixInit, context, pipeline), else the CUDA BVH backend; optix = OptiX or the error; cuda.
+// Errors start with "no CUDA device" when there is none (the tests skip on it).
+Gpu* gpu_init(std::string& err, const char* backend = nullptr);
 void gpu_destroy(Gpu* g);
+std::string gpu_backend(const Gpu& g);   // "optix", or "cuda (OptiX: <why not>)"
+
 // GAS, compacted, inputs freed (t.slot < slots.size()). When a slot transmits (tau > 0) or perSlot is set (the bounce
 // pass reads each slot's rho): one SBT record per slot (within the device's records per GAS), any-hit on the
 // transmitting ones; else one record, the layout of an all-opaque scene. Geometry flags are fixed at build: a slot that
@@ -217,10 +222,19 @@ struct GpuStats {
   size_t buildTempBytes = 0, buildOutputBytes = 0;   // the last build's OptiX temp and uncompacted output
 };
 GpuStats gpu_stats(const Gpu& g);
-// TERMINATE_ON_FIRST_HIT [| CULL_BACK_FACING_TRIANGLES], | DISABLE_ANYHIT unless a slot transmits (translucent)
+// kRayFirstHit [| kRayCullBack], | kRayNoAnyhit unless a slot transmits (translucent)
 unsigned gpu_ray_flags(bool cullBackfaces, bool translucent);
-// The bounce pass's closest hits: DISABLE_ANYHIT [| CULL_BACK_FACING_TRIANGLES] (it handles translucent slots itself)
+// The bounce pass's closest hits: kRayNoAnyhit [| kRayCullBack] (it handles translucent slots itself)
 unsigned gpu_bounce_flags(bool cullBackfaces);
+
+// ------------------------------------------------------------------ gpu.cu <-> the CUDA backend (bvh.cpp, trace_cuda.cu)
+enum TraceProg : int { kBits, kBytes, kBounce, kView };   // the raygens (OptiX program groups / CUDA kernels)
+size_t bvh_bytes(size_t nTris);   // the device bytes bvh_build's blob takes at most for nTris triangles (0 for none)
+// The CUDA backend's scene of t (bvh.h) into blob, host side: slot words from t.slot when slotted (kTriTranslucent where
+// that Slot transmits), else 0. Throws std::bad_alloc when host memory runs out.
+bool bvh_build(const Tris& t, const std::vector<Slot>& slots, bool slotted, std::vector<float4>& blob, std::string& err);
+bool cuda_rt_params(const Params& p, std::string& err);                    // the kernels' launch parameters
+bool cuda_rt_launch(int prog, size_t nx, size_t ny, std::string& err);    // raygen prog over nx x ny launch indices, async
 
 // ------------------------------------------------------------------ run.cpp
 bool npy_write_header(std::FILE* f, size_t rows, size_t cols, const char* descr);   // .npy v1.0 [rows x cols] C order, descr "<f8" / "<f4" / "<u4" / "<u1"

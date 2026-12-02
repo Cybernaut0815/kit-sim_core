@@ -317,6 +317,7 @@ static bool run_views(const std::vector<SimulationMeshView>& meshes, const Optio
   out.stats.rays = st.rays - st0.rays;
   out.stats.launches = st.launches - st0.launches;
   out.stats.gasBytes = st.gasBytes;
+  if (opt.verbose) std::fprintf(stderr, "info: ray tracing: %s\n", gpu_backend(*g).c_str());
   if (opt.verbose)
     std::fprintf(stderr, "info: GAS %.1f MB build %.0f ms, %zu launches, %.3g rays in %.0f ms (%.2f GRays/s), reduce %.0f ms, chunk cap %.0f MB\n",
                  st.gasBytes / 1048576.0, st.buildMs, out.stats.launches, double(out.stats.rays), out.stats.traceMs,

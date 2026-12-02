@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Commons-Clause-1.0
+// The CUDA backend of trace_dev.cu (included there under DAYLIGHT_RT_CUDA): rt_trace over the scene bvh.cpp built
+// (bvh.h), on the CUDA cores. What OptiX's RT cores do, in software:
+// - triangles: the watertight test of Woop, Benthin & Wald 2013 (JCGT 2(1)), relative to the ray origin as the hardware
+//   is: rays through a shared edge or vertex hit at least one of its triangles (no leaks between them); the edge
+//   functions rounded per operation (no fma contraction under --use_fast_math), so a shared edge's two functions are
+//   exact negatives; zero ones recomputed in double. Front face = the vertices wind counterclockwise seen from the ray
+//   origin (det > 0), as OptiX's.
+// - any-hit (a ray with any-hit on meeting a kTriTranslucent triangle): transmit() once per crossing, the crossing
+//   ignored; a ray exactly through an edge two translucent triangles share crosses once: the edge counts for the
+//   triangle that runs it from its lexicographically smaller vertex (consistently wound neighbours run it oppositely).
+//   ponytail: a ray exactly through a shared vertex takes every triangle there that owns both its edges at it (one for
+//   a quad's two triangles, not proven for any fan); count vertex crossings per fan if such rays matter
+// - traversal: BVH2 with both child boxes in the parent (bvh.h), a stack in local memory; first hit (any order, no child
+//   ordering) or closest (nearer child first, t shrinking); boxes tested in [tmin, t] widened by 4 ulps for float error.
+//   The stack holds 64 entries: bvh.cpp refuses deeper trees.
+#include "bvh.h"
+
+// The hit of rt_trace (closest, or first found): t, its triangle (vertices, prim, slot word), barycentrics of v1 / v2,
+// the side it was met from. Valid while params.gas is.
+struct HitObj {
+  float t = 0.f, b1 = 0.f, b2 = 0.f;
+  const float4* q = nullptr;   // the triangle (3 x float4), null: no hit
+  float3 d;                    // the ray direction
+  bool fr = false;
+  __forceinline__ __device__ bool hit() const { return q != nullptr; }
+  __forceinline__ __device__ float tmax() const { return t; }
+  __forceinline__ __device__ void verts(float3 v[3]) const {
+    for (int k = 0; k < 3; ++k) { const float4 a = __ldg(q + k); v[k] = make_float3(a.x, a.y, a.z); }
+  }
+  __forceinline__ __device__ float2 bary() const { return make_float2(b1, b2); }
+  __forceinline__ __device__ bool front() const { return fr; }
+  __forceinline__ __device__ Slot slot() const { return params.slots[__float_as_uint(__ldg(&q[1].w)) & ~kTriTranslucent]; }
+  __forceinline__ __device__ unsigned prim() const { return __float_as_uint(__ldg(&q[0].w)); }
+  __forceinline__ __device__ float3 dir() const { return d; }
+};
+
+namespace rt {
+
+static __forceinline__ __device__ float comp(float3 v, int k) { return k == 0 ? v.x : k == 1 ? v.y : v.z; }
+static __forceinline__ __device__ float safe_rcp(float x) { return __frcp_rn(fabsf(x) > 1e-20f ? x : copysignf(1e-20f, x)); }
+static __forceinline__ __device__ bool lex_less(float3 a, float3 b) { return a.x != b.x ? a.x < b.x : a.y != b.y ? a.y < b.y : a.z < b.z; }
+
+// Per ray: the box slabs' reciprocals and the shear of the watertight test (kz the dominant axis, kx / ky swapped when
+// d[kz] < 0 so the winding keeps its sign).
+struct Ray {
+  float3 o, d, inv;
+  int kx, ky, kz;
+  float Sx, Sy, Sz;
+  __forceinline__ __device__ Ray(float3 o_, float3 d_) : o(o_), d(d_) {
+    inv = make_float3(safe_rcp(d.x), safe_rcp(d.y), safe_rcp(d.z));
+    const float ax = fabsf(d.x), ay = fabsf(d.y), az = fabsf(d.z);
+    kz = ax > ay ? (ax > az ? 0 : 2) : (ay > az ? 1 : 2);
+    kx = kz == 2 ? 0 : kz + 1;
+    ky = kx == 2 ? 0 : kx + 1;
+    const float dz = comp(d, kz);
+    if (dz < 0.f) { const int t = kx; kx = ky; ky = t; }
+    Sx = __fdiv_rn(comp(d, kx), dz); Sy = __fdiv_rn(comp(d, ky), dz); Sz = __fdiv_rn(1.f, dz);
+  }
+  // Entry t of the box [lo, hi] when the ray meets it within [t0, t1], else +inf. (lo - o) x inv: exact 0 where the
+  // origin lies on a face, so axis-parallel rays (the zenith) keep the faces they start on.
+  __forceinline__ __device__ float box(float3 lo, float3 hi, float t0, float t1) const {
+    const float ax = __fmul_rn(lo.x - o.x, inv.x), bx = __fmul_rn(hi.x - o.x, inv.x);
+    const float ay = __fmul_rn(lo.y - o.y, inv.y), by = __fmul_rn(hi.y - o.y, inv.y);
+    const float az = __fmul_rn(lo.z - o.z, inv.z), bz = __fmul_rn(hi.z - o.z, inv.z);
+    const float tn = fmaxf(fmaxf(fminf(ax, bx), fminf(ay, by)), fmaxf(fminf(az, bz), t0));
+    const float tf = fminf(fminf(fmaxf(ax, bx), fmaxf(ay, by)), fminf(fmaxf(az, bz), t1));
+    return tn <= tf * 1.00000048f ? tn : __int_as_float(0x7f800000);   // 4 ulps: the slabs' float error
+  }
+};
+
+// Watertight test of the triangle v[3] (relative to the origin). U, V, W: the edge functions of v1v2, v2v0, v0v1;
+// det = their sum (> 0: front face). False: no hit (or degenerate, or culled); else t (unchecked against the ray's
+// range) and the barycentrics of v1, v2. own: the zero edges (exactly through an edge) belong to this triangle.
+static __forceinline__ __device__ bool tri(const Ray& r, const float3 v[3], bool cull, float& t, float& b1, float& b2, bool& front, bool& own) {
+  const float3 A = make_float3(v[0].x - r.o.x, v[0].y - r.o.y, v[0].z - r.o.z);
+  const float3 B = make_float3(v[1].x - r.o.x, v[1].y - r.o.y, v[1].z - r.o.z);
+  const float3 C = make_float3(v[2].x - r.o.x, v[2].y - r.o.y, v[2].z - r.o.z);
+  const float Akz = comp(A, r.kz), Bkz = comp(B, r.kz), Ckz = comp(C, r.kz);
+  const float Ax = comp(A, r.kx) - r.Sx * Akz, Ay = comp(A, r.ky) - r.Sy * Akz;
+  const float Bx = comp(B, r.kx) - r.Sx * Bkz, By = comp(B, r.ky) - r.Sy * Bkz;
+  const float Cx = comp(C, r.kx) - r.Sx * Ckz, Cy = comp(C, r.ky) - r.Sy * Ckz;
+  float U = __fsub_rn(__fmul_rn(Cx, By), __fmul_rn(Cy, Bx));
+  float V = __fsub_rn(__fmul_rn(Ax, Cy), __fmul_rn(Ay, Cx));
+  float W = __fsub_rn(__fmul_rn(Bx, Ay), __fmul_rn(By, Ax));
+  if (U == 0.f || V == 0.f || W == 0.f) {   // on an edge in float: decide in double (the products exact)
+    U = float(double(Cx) * double(By) - double(Cy) * double(Bx));
+    V = float(double(Ax) * double(Cy) - double(Ay) * double(Cx));
+    W = float(double(Bx) * double(Ay) - double(By) * double(Ax));
+  }
+  if ((U < 0.f || V < 0.f || W < 0.f) && (U > 0.f || V > 0.f || W > 0.f)) return false;
+  const float det = U + V + W;
+  if (det == 0.f || (cull && det < 0.f)) return false;
+  const float T = U * (r.Sz * Akz) + V * (r.Sz * Bkz) + W * (r.Sz * Ckz);
+  t = __fdiv_rn(T, det);
+  b1 = __fdiv_rn(V, det); b2 = __fdiv_rn(W, det);
+  front = det > 0.f;
+  own = (U != 0.f || lex_less(v[1], v[2])) && (V != 0.f || lex_less(v[2], v[0])) && (W != 0.f || lex_less(v[0], v[1]));
+  return true;
+}
+
+// The crossing transmit() reads (any-hit), from the triangle's vertices.
+struct Crossing {
+  const float3* v; float3 d; bool fr;
+  __forceinline__ __device__ bool front() const { return fr; }
+  __forceinline__ __device__ void verts(float3 w[3]) const { w[0] = v[0]; w[1] = v[1]; w[2] = v[2]; }
+  __forceinline__ __device__ float3 dir() const { return d; }
+};
+
+enum Mode { kOcclude, kTransmit, kClosest };
+
+// M: kOcclude (first hit, every triangle opaque), kTransmit (first opaque hit; translucent crossings multiply T, a
+// product under 1/510 ends the ray as a hit), kClosest (every triangle opaque).
+template <int M>
+static __forceinline__ __device__ HitObj trace(float3 o, float3 d, float tmin, float tmax, bool cull, float* T) {
+  HitObj h;
+  h.d = d;
+  if (!params.gas) return h;
+  const char* base = reinterpret_cast<const char*>(params.gas);
+  const BvhHead hd = *reinterpret_cast<const BvhHead*>(base);
+  const float4* nodes = reinterpret_cast<const float4*>(base + hd.nodeOff);
+  const float4* tris = reinterpret_cast<const float4*>(base + hd.triOff);
+  const Ray r(o, d);
+  float tcur = tmax;
+  uint2 stack[64];   // (ref, count): count 0 = a node, else a leaf of count triangles from ref
+  int sp = 0;
+  uint2 cur = make_uint2(0, hd.nNodes ? 0u : hd.nTris);   // the root, or the one leaf of a small scene
+  for (;;) {
+    if (cur.y == 0) {   // a node: enter its children the ray meets, the nearer first (closest) or the left
+      const float4* nd = nodes + 4 * size_t(cur.x);
+      const float4 a = __ldg(nd), b = __ldg(nd + 1), c = __ldg(nd + 2), e = __ldg(nd + 3);
+      const float tl = r.box(make_float3(a.x, a.y, a.z), make_float3(b.x, b.y, b.z), tmin, tcur);
+      const float tr = r.box(make_float3(c.x, c.y, c.z), make_float3(e.x, e.y, e.z), tmin, tcur);
+      const uint2 L = make_uint2(__float_as_uint(a.w), __float_as_uint(c.w)), R = make_uint2(__float_as_uint(b.w), __float_as_uint(e.w));
+      const bool hl = tl < __int_as_float(0x7f800000), hr = tr < __int_as_float(0x7f800000);
+      if (hl && hr) {
+        const bool rFirst = M == kClosest && tr < tl;
+        stack[sp++] = rFirst ? L : R;
+        cur = rFirst ? R : L;
+        continue;
+      }
+      if (hl || hr) { cur = hl ? L : R; continue; }
+    } else {
+      for (unsigned k = cur.x; k < cur.x + cur.y; ++k) {
+        const float4* q = tris + 3 * size_t(k);
+        const float4 a = __ldg(q), b = __ldg(q + 1), c = __ldg(q + 2);
+        const float3 v[3] = {make_float3(a.x, a.y, a.z), make_float3(b.x, b.y, b.z), make_float3(c.x, c.y, c.z)};
+        float t, b1, b2;
+        bool front, own;
+        if (!tri(r, v, cull, t, b1, b2, front, own) || !(t >= tmin && t <= tcur)) continue;
+        if (M == kTransmit && (__float_as_uint(b.w) & kTriTranslucent)) {
+          if (!own) continue;   // the other triangle on this edge crosses it
+          if (transmit(params.slots[__float_as_uint(b.w) & ~kTriTranslucent], Crossing{v, d, front}, *T)) continue;
+        }
+        h.t = t; h.b1 = b1; h.b2 = b2; h.q = q; h.fr = front;
+        if (M != kClosest) return h;
+        tcur = t;
+      }
+    }
+    if (sp == 0) return h;
+    cur = stack[--sp];
+  }
+}
+
+}  // namespace rt
+
+static __forceinline__ __device__ HitObj rt_trace(float3 o, float3 d, float tmin, float tmax, unsigned flags) {
+  const bool cull = (flags & kRayCullBack) != 0;
+  return (flags & kRayFirstHit) ? rt::trace<rt::kOcclude>(o, d, tmin, tmax, cull, nullptr) : rt::trace<rt::kClosest>(o, d, tmin, tmax, cull, nullptr);
+}
+// Any-hit on (byte mode): T (float bits) = the transmittance so far, multiplied at each translucent crossing.
+static __forceinline__ __device__ HitObj rt_trace(float3 o, float3 d, float tmin, float tmax, unsigned flags, unsigned& T) {
+  float t = __uint_as_float(T);
+  const HitObj h = rt::trace<rt::kTransmit>(o, d, tmin, tmax, (flags & kRayCullBack) != 0, &t);
+  T = __float_as_uint(t);
+  return h;
+}
+
+#define RAYGEN(name)                                                                                          \
+  static __forceinline__ __device__ void rg_##name(uint3 li);                                                 \
+  extern "C" __global__ void __launch_bounds__(128) k_rt_##name(unsigned nx, unsigned ny, unsigned y0) {     \
+    const uint3 li = make_uint3(blockIdx.x * blockDim.x + threadIdx.x, y0 + blockIdx.y, 0);                 \
+    if (li.x < nx && li.y < ny) rg_##name(li);                                                                \
+  }                                                                                                           \
+  static __forceinline__ __device__ void rg_##name(uint3 li)

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Commons-Clause-1.0
-// OptiX device program, compiled to OptiX-IR and embedded. __raygen__bits: one launch index per (sensor i, 32-direction
-// word w), bit k of bits[w*nc + i] = direction w*32+k is in the sensor's hemisphere and unoccluded; __raygen__bytes (a
-// slot transmits): the same launch, bytes[d*nc + i] = the transmittance along direction d instead (x255, 0 = culled or
-// blocked); __raygen__bounce: one launch index per sensor, the paths of reflected light (--bounces) binned into
-// dc[b*nc + i]; __raygen__view (views): the launch of __raygen__bits, the class and distance of each direction's
-// closest hit into cls / dist[d*nc + i].
-#include <optix.h>
+// The device programs of both ray tracing backends, one source. Compiled to OptiX-IR and embedded (the OptiX backend), and
+// as plain CUDA kernels by trace_cuda.cu with DAYLIGHT_RT_CUDA (the CUDA backend: rt_cuda.cuh's BVH). The backends differ
+// only in rt_trace and the hit it returns; every rule below is shared.
+// raygen bits: one launch index per (sensor i, 32-direction word w), bit k of bits[w*nc + i] = direction w*32+k is in
+// the sensor's hemisphere and unoccluded; raygen bytes (a slot transmits): the same launch, bytes[d*nc + i] = the
+// transmittance along direction d instead (x255, 0 = culled or blocked); raygen bounce: one launch index per sensor, the
+// paths of reflected light (--bounces) binned into dc[b*nc + i]; raygen view (views): the launch of raygen bits, the
+// class and distance of each direction's closest hit into cls / dist[d*nc + i].
 #include <cfloat>
 #include "glass.h"
 #include "params.h"
@@ -29,21 +30,94 @@ static __forceinline__ __device__ float3 operator-(float3 a, float3 b) { return 
 static __forceinline__ __device__ float3 operator*(float s, float3 a) { return make_float3(s * a.x, s * a.y, s * a.z); }
 static __forceinline__ __device__ float dot(float3 a, float3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 
-// The triangle of the current hit (one GAS: object = world): hit point p, unit normal n on the side the ray came from,
+// A translucent slot's triangle, once per crossing: T *= what passes, tau (porous, or glass with --fresnel off), Radiance
+// glass T(cos) of the triangle, or 1 on a thin solid's exit face. h: the crossing (front(), verts(v), dir(): fetched only
+// where needed). False when T would round to byte 0 (or is NaN): blocked.
+template <class H> static __forceinline__ __device__ bool transmit(const Slot& s, const H& h, float& T) {
+  float t = s.tau;
+  if ((s.flags & kSlotThin) && h.front() == ((s.flags & kSlotInward) != 0)) t = 1.f;   // entry = front face unless inward
+  else if (s.flags & kSlotGlass) {
+    float3 v[3];
+    h.verts(v);
+    const float ax = v[1].x - v[0].x, ay = v[1].y - v[0].y, az = v[1].z - v[0].z;
+    const float bx = v[2].x - v[0].x, by = v[2].y - v[0].y, bz = v[2].z - v[0].z;
+    const float nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
+    const float3 d = h.dir();   // unit (direction table)
+    float R;
+    glass_TR(fabsf(nx * d.x + ny * d.y + nz * d.z) * rsqrtf(nx * nx + ny * ny + nz * nz), s.tn, t, R);
+  }
+  T = t * T;
+  return T >= 1.f / 510.f;
+}
+
+// The backend: rt_trace(o, d, tmin, tmax, flags[, T]) traverses params.gas and returns the hit (closest, or with kRayFirstHit
+// the first found; with any-hit on, T = the transmittance product of the translucent crossings, see transmit). The hit:
+// hit(), tmax() (its t), verts(v), bary(), front() (the side the ray came from is the front), slot(), prim() (the triangle
+// in build order), dir(). RAYGEN(name) { body } defines a raygen entry with its launch index li.
+#ifdef DAYLIGHT_RT_CUDA
+#include "rt_cuda.cuh"
+#else
+#include <optix.h>
+static_assert(kRayNoAnyhit == OPTIX_RAY_FLAG_DISABLE_ANYHIT && kRayFirstHit == OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT &&
+              kRayCullBack == OPTIX_RAY_FLAG_CULL_BACK_FACING_TRIANGLES, "params.h ray flags are OptiX's");
+// OptiX keeps the hit in the thread's hit object: every getter reads it there, on demand (no value more live across the
+// traversals than the code asks for), so the hit is valid until the next rt_trace.
+struct HitObj {
+  __forceinline__ __device__ bool hit() const { return optixHitObjectIsHit(); }
+  __forceinline__ __device__ float tmax() const { return optixHitObjectGetRayTmax(); }
+  __forceinline__ __device__ void verts(float3 v[3]) const { optixHitObjectGetTriangleVertexData(v); }
+  __forceinline__ __device__ float2 bary() const { return optixHitObjectGetTriangleBarycentrics(); }
+  __forceinline__ __device__ bool front() const { return optixIsFrontFaceHit(optixHitObjectGetHitKind()); }
+  __forceinline__ __device__ Slot slot() const { return *reinterpret_cast<const Slot*>(optixHitObjectGetSbtDataPointer()); }
+  __forceinline__ __device__ unsigned prim() const { return optixHitObjectGetPrimitiveIndex(); }
+  __forceinline__ __device__ float3 dir() const { return optixHitObjectGetWorldRayDirection(); }
+};
+static __forceinline__ __device__ HitObj rt_trace(float3 o, float3 d, float tmin, float tmax, unsigned flags) {
+  optixTraverse(params.gas, o, d, tmin, tmax, 0.f, OptixVisibilityMask(1), flags, 0, 1, 0);
+  return {};
+}
+static __forceinline__ __device__ HitObj rt_trace(float3 o, float3 d, float tmin, float tmax, unsigned flags, unsigned& T) {
+  optixTraverse(params.gas, o, d, tmin, tmax, 0.f, OptixVisibilityMask(1), flags, 0, 1, 0, T);
+  return {};
+}
+#define RAYGEN(name)                                                                       \
+  static __forceinline__ __device__ void rg_##name(uint3 li);                              \
+  extern "C" __global__ void __raygen__##name() { rg_##name(optixGetLaunchIndex()); }      \
+  static __forceinline__ __device__ void rg_##name(uint3 li)
+
+// The candidate of the any-hit program, as transmit reads it.
+struct AnyHit {
+  __forceinline__ __device__ bool front() const { return optixIsFrontFaceHit(); }
+  __forceinline__ __device__ void verts(float3 v[3]) const { optixGetTriangleVertexData(v); }   // the current hit: no ALLOW_RANDOM_VERTEX_ACCESS (OptiX 9)
+  __forceinline__ __device__ float3 dir() const { return optixGetWorldRayDirection(); }          // one GAS: object = world
+};
+// A translucent slot's triangle (REQUIRE_SINGLE_ANYHIT_CALL, so once per crossing): payload 0 = the transmittance so far.
+extern "C" __global__ void __anyhit__tr() {
+  float T = __uint_as_float(optixGetPayload_0());
+  const bool passes = transmit(*reinterpret_cast<const Slot*>(optixGetSbtDataPointer()), AnyHit{}, T);
+  optixSetPayload_0(__float_as_uint(T));
+  if (!passes) optixTerminateRay();   // would round to byte 0 (or NaN): blocked
+  optixIgnoreIntersection();
+}
+extern "C" __global__ void __miss__ms() {}         // never invoked (optixTraverse without shader invocation)
+extern "C" __global__ void __closesthit__ch() {}   // ditto; the SBT needs the records
+#endif
+
+// The triangle of a hit (one GAS: object = world): hit point p, unit normal n on the side the ray came from,
 // ext = its largest edge coordinate from vertex 0, and lift = 2^-20 x ext along n (2 mm at 2 km), what new origins
 // leave it by. The hardware intersects relative to the ray origin, ~2^-24 x that extent off (measured: 1.1e-4 m on a
 // 2 km quad): without the lift a tenth of the rays leaving a 2 km quad near the origin met it, or its coplanar
 // neighbour, again. False when degenerate.
 struct Hit { float3 p, n, lift; float ext; bool front; };
-static __forceinline__ __device__ bool hit_triangle(Hit& h) {
+static __forceinline__ __device__ bool hit_triangle(const HitObj& o, Hit& h) {
   float3 tv[3];
-  optixHitObjectGetTriangleVertexData(tv);
-  const float2 bc = optixHitObjectGetTriangleBarycentrics();
+  o.verts(tv);
+  const float2 bc = o.bary();
   const float3 e1 = tv[1] - tv[0], e2 = tv[2] - tv[0];
   const float3 ng = make_float3(e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x);
   const float l2 = dot(ng, ng);
   if (!(l2 > 0.f)) return false;
-  h.front = optixIsFrontFaceHit(optixHitObjectGetHitKind());
+  h.front = o.front();
   h.n = (h.front ? rsqrtf(l2) : -rsqrtf(l2)) * ng;
   h.p = tv[0] + bc.x * e1 + bc.y * e2;
   h.ext = fmaxf(fmaxf(fmaxf(fabsf(e1.x), fabsf(e1.y)), fmaxf(fabsf(e1.z), fabsf(e2.x))), fmaxf(fabsf(e2.y), fabsf(e2.z)));
@@ -57,39 +131,38 @@ static __forceinline__ __device__ bool hit_triangle(Hit& h) {
 // it for real and is blocked. ponytail: near the recentred origin offset_ray's 2^-16 m x cos(tilt) is under a km-sized
 // triangle's error, so such a ray can still miss the plane (t under tmin: +0.7 % for a 45 deg vertex sensor on a 2 km
 // ground); lift sensor origins with the scene's extent if that matters (default numbers move)
-static __forceinline__ __device__ bool own_plane(const Hit& h, float3 d, float3 n) {
-  return optixHitObjectGetRayTmax() * fabsf(dot(d, h.n)) < h.ext * 2.3841858e-7f && dot(n, h.n) <= 0.f;
+static __forceinline__ __device__ bool own_plane(const HitObj& o, const Hit& h, float3 d, float3 n) {
+  return o.tmax() * fabsf(dot(d, h.n)) < h.ext * 2.3841858e-7f && dot(n, h.n) <= 0.f;
 }
 static __forceinline__ __device__ float3 through(const Hit& h) { return offset_ray(h.p, -1.f * h.n) - h.lift; }   // the origin past it
 
 // A visibility ray's reported hit is an own plane of the sensor (normal n): first one comparison, read from the hit
-// object (no value more live across the visibility traversals), the hit lies under 1/32 m above the sensor's plane, as
-// an own plane's does for triangles up to 2^17 m; only then its triangle is fetched. Any other hit blocks the ray.
-static __forceinline__ __device__ bool own_hit(float3 n) {
-  const float3 d = optixHitObjectGetWorldRayDirection();
+// (no value more live across the visibility traversals), the hit lies under 1/32 m above the sensor's plane, as an own
+// plane's does for triangles up to 2^17 m; only then its triangle is fetched. Any other hit blocks the ray.
+static __forceinline__ __device__ bool own_hit(const HitObj& o, float3 n) {
+  const float3 d = o.dir();
   Hit h;
-  return optixHitObjectGetRayTmax() * dot(n, d) < 1.f / 32.f && hit_triangle(h) && own_plane(h, d, n);
+  return o.tmax() * dot(n, d) < 1.f / 32.f && hit_triangle(o, h) && own_plane(o, h, d, n);
 }
 // Then the ray is walked again by closest hits (the first hit reported need not be the nearest), on its own line, past
 // the sensor's own plane(s): the tmin the rest of the ray goes on from when nothing comes next or, with translucent, a
 // translucent slot; 0 = blocked.
 static __forceinline__ __device__ float past_own_plane(float3 o, float3 d, float3 n, bool translucent) {
-  const unsigned flags = (params.rayFlags & ~OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT) | OPTIX_RAY_FLAG_DISABLE_ANYHIT;
+  const unsigned flags = (params.rayFlags & ~kRayFirstHit) | kRayNoAnyhit;
   float tmin = 1e-5f;
   for (unsigned seg = 0; seg < 4; ++seg) {
-    optixTraverse(params.gas, o, d, tmin, FLT_MAX, 0.f, OptixVisibilityMask(1), flags, 0, 1, 0);
-    if (!optixHitObjectIsHit()) return tmin;
+    const HitObj ho = rt_trace(o, d, tmin, FLT_MAX, flags);
+    if (!ho.hit()) return tmin;
     Hit h;
-    if (!hit_triangle(h)) return 0.f;
-    if (!own_plane(h, d, n)) return translucent && reinterpret_cast<const Slot*>(optixHitObjectGetSbtDataPointer())->tau > 0.f ? tmin : 0.f;
-    tmin = __uint_as_float(__float_as_uint(optixHitObjectGetRayTmax()) + 1);   // the next float past it
+    if (!hit_triangle(ho, h)) return 0.f;
+    if (!own_plane(ho, h, d, n)) return translucent && ho.slot().tau > 0.f ? tmin : 0.f;
+    tmin = __uint_as_float(__float_as_uint(ho.tmax()) + 1);   // the next float past it
   }
   return 0.f;
 }
 
 // Every slot opaque: no payload, no any-hit (the hot path of default runs; byte mode has its own raygen).
-extern "C" __global__ void __raygen__bits() {
-  const uint3 li = optixGetLaunchIndex();
+RAYGEN(bits) {
   const unsigned i = li.x, w = li.y;
   const float3 n = params.N[i];
   const float3 o = offset_ray(params.P[i], n);
@@ -100,20 +173,19 @@ extern "C" __global__ void __raygen__bits() {
     const float3 dir = params.D[d];
     if (n.x * dir.x + n.y * dir.y + n.z * dir.z <= 0.f) continue;   // hemisphere cull
     // tmin 1e-5 m: ignore hits at the origin (sensor exactly in an occluder plane), as Radiance does; scenes are in metres
-    optixTraverse(params.gas, o, dir, 1e-5f, FLT_MAX, 0.f, OptixVisibilityMask(1), params.rayFlags, 0, 1, 0);
-    if (!optixHitObjectIsHit()) word |= 1u << k;
-    else if (own_hit(n) && past_own_plane(o, params.D[d], n, false) > 0.f) word |= 1u << k;   // D reloaded: see own_hit
+    const HitObj ho = rt_trace(o, dir, 1e-5f, FLT_MAX, params.rayFlags);
+    if (!ho.hit()) word |= 1u << k;
+    else if (own_hit(ho, n) && past_own_plane(o, params.D[d], n, false) > 0.f) word |= 1u << k;   // D reloaded: see own_hit
   }
   params.bits[w * params.nc + i] = word;
 }
 
-// Byte mode (a slot transmits): payload 0 = the transmittance along the ray (float bits), multiplied by __anyhit__tr at
-// every translucent crossing; stays 0 when culled or blocked. Past the sensor's own plane the ray is traced on again.
+// Byte mode (a slot transmits): T = the transmittance along the ray, multiplied at every translucent crossing (transmit);
+// stays 0 when culled or blocked. Past the sensor's own plane the ray is traced on again.
 // ponytail: a translucent own plane still passes its tau where float error meets it (any-hit: no hit reported, or one
-// that is not an own plane); test own_plane in __anyhit__tr (a vertex fetch per porous crossing) if sensors lie on large
+// that is not an own plane); test own_plane in transmit (a vertex fetch per porous crossing) if sensors lie on large
 // translucent sheets
-extern "C" __global__ void __raygen__bytes() {
-  const uint3 li = optixGetLaunchIndex();
+RAYGEN(bytes) {
   const unsigned i = li.x, w = li.y;
   const float3 n = params.N[i];
   const float3 o = offset_ray(params.P[i], n);
@@ -124,16 +196,15 @@ extern "C" __global__ void __raygen__bytes() {
     unsigned t = 0;
     if (n.x * dir.x + n.y * dir.y + n.z * dir.z > 0.f) {   // hemisphere cull
       t = __float_as_uint(1.f);
-      optixTraverse(params.gas, o, dir, 1e-5f, FLT_MAX, 0.f, OptixVisibilityMask(1), params.rayFlags, 0, 1, 0, t);
-      if (optixHitObjectIsHit()) {
+      const HitObj ho = rt_trace(o, dir, 1e-5f, FLT_MAX, params.rayFlags, t);
+      if (ho.hit()) {
         t = 0;
-        if (own_hit(n)) {
+        if (own_hit(ho, n)) {
           const float3 dd = params.D[d];   // reloaded: see own_hit
           const float t0 = past_own_plane(o, dd, n, true);
           if (t0 > 0.f) {
             t = __float_as_uint(1.f);
-            optixTraverse(params.gas, o, dd, t0, FLT_MAX, 0.f, OptixVisibilityMask(1), params.rayFlags, 0, 1, 0, t);
-            if (optixHitObjectIsHit()) t = 0;
+            if (rt_trace(o, dd, t0, FLT_MAX, params.rayFlags, t).hit()) t = 0;
           }
         }
       }
@@ -142,29 +213,7 @@ extern "C" __global__ void __raygen__bytes() {
   }
 }
 
-// A translucent slot's triangle (REQUIRE_SINGLE_ANYHIT_CALL, so once per crossing): payload 0 *= what passes, tau
-// (porous, or glass with --fresnel off), Radiance glass T(cos) of the hit triangle, or 1 on a thin solid's exit face.
-extern "C" __global__ void __anyhit__tr() {
-  const Slot s = *reinterpret_cast<const Slot*>(optixGetSbtDataPointer());
-  float T = s.tau;
-  if ((s.flags & kSlotThin) && optixIsFrontFaceHit() == ((s.flags & kSlotInward) != 0)) T = 1.f;   // entry = front face unless inward
-  else if (s.flags & kSlotGlass) {
-    float3 v[3];
-    optixGetTriangleVertexData(v);   // the current hit: no ALLOW_RANDOM_VERTEX_ACCESS needed (OptiX 9)
-    const float ax = v[1].x - v[0].x, ay = v[1].y - v[0].y, az = v[1].z - v[0].z;
-    const float bx = v[2].x - v[0].x, by = v[2].y - v[0].y, bz = v[2].z - v[0].z;
-    const float nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
-    const float3 d = optixGetWorldRayDirection();   // unit (direction table); one GAS: object = world
-    float R;
-    glass_TR(fabsf(nx * d.x + ny * d.y + nz * d.z) * rsqrtf(nx * nx + ny * ny + nz * nz), s.tn, T, R);
-  }
-  T *= __uint_as_float(optixGetPayload_0());
-  optixSetPayload_0(__float_as_uint(T));
-  if (!(T >= 1.f / 510.f)) optixTerminateRay();   // would round to byte 0 (or NaN): blocked
-  optixIgnoreIntersection();
-}
-
-// Views, launched as __raygen__bits: a warp traces one direction for 32 neighbouring sensors. Direction d = row * nAz +
+// Views, launched as raygen bits: a warp traces one direction for 32 neighbouring sensors. Direction d = row * nAz +
 // column, one point per cell (jitter: uniform in the cell's solid angle, seeded by the global element, d and the side, so
 // chunks and launches change nothing; else the cell's middle in azimuth and in sine of elevation), in the sensor's frame
 // (forward = n, right = horizontal, up; a level gaze: forward = n turned level, up = +z) or, 360 mode, the world's
@@ -175,8 +224,7 @@ extern "C" __global__ void __anyhit__tr() {
 // above the horizon (dir.z >= 0, as daylight's sky_bin), else ground. A downward ray ends at the virtual ground:
 // traced 1 cm past its plane, so geometry lying on it (a terrain at the lowest point, a lake) wins, a ray meeting
 // nothing is ground at the plane's distance. A degenerate element (zero normal) traces nothing: all own surface.
-extern "C" __global__ void __raygen__view() {
-  const uint3 li = optixGetLaunchIndex();
+RAYGEN(view) {
   const unsigned i = li.x, w = li.y, gi = params.i0 + i;   // gi: the global sensor (seeds)
   const unsigned element = gi / params.nS, side = params.nS == 2 ? gi % 2 : params.back;
   const float3 n = params.N[i];
@@ -216,12 +264,12 @@ extern "C" __global__ void __raygen__view() {
       float tmin = 1e-5f;
       unsigned own = 0, panes = 0;
       for (;;) {
-        optixTraverse(params.gas, o, dir, tmin, tmax, 0.f, OptixVisibilityMask(1), params.rayFlags, 0, 1, 0);
-        if (!optixHitObjectIsHit()) { cl = dir.z >= 0.f ? 0 : 1; t = tg; break; }   // tg: inf unless the plane ends it
-        t = optixHitObjectGetRayTmax();
-        if (own_hit(n)) { if (++own == 4) break; }   // the sensor's own plane: 4 segments, then an obstruction at the last
+        const HitObj ho = rt_trace(o, dir, tmin, tmax, params.rayFlags);
+        if (!ho.hit()) { cl = dir.z >= 0.f ? 0 : 1; t = tg; break; }   // tg: inf unless the plane ends it
+        t = ho.tmax();
+        if (own_hit(ho, n)) { if (++own == 4) break; }   // the sensor's own plane: 4 segments, then an obstruction at the last
         else {
-          const unsigned char lb = params.label ? params.label[optixHitObjectGetPrimitiveIndex()] : 2;
+          const unsigned char lb = params.label ? params.label[ho.prim()] : 2;
           if (lb != kLabelPass) { cl = lb; break; }
           if (++panes > kMaxPanes) break;   // glass (--transmission on): passed; past kMaxPanes an obstruction at the last
         }
@@ -272,8 +320,8 @@ static __forceinline__ __device__ unsigned sky_bin(float3 d) {
 // Thread i alone adds to row i, in sample order: no atomics, deterministic.
 // ponytail: rows sum in float; a bin fed by all of M = 65536 paths rounds by ~5e-4 (a few hundred paths per bin, the
 // usual case, by ~1e-6); double rows (2x the chunk memory) if single-bin sensors need better
-extern "C" __global__ void __raygen__bounce() {
-  const unsigned i = optixGetLaunchIndex().x, gi = params.i0 + i;
+RAYGEN(bounce) {
+  const unsigned i = li.x, gi = params.i0 + i;
   const float3 n = params.N[i], o0 = offset_ray(params.P[i], n);
   const uint3 rot = pcg3d(gi, ~0u, ~0u);
   const float r0 = u01(rot.x), r1 = u01(rot.y), weight = 3.14159265f / float(params.M);
@@ -285,12 +333,12 @@ extern "C" __global__ void __raygen__bounce() {
     unsigned diffuse = 0, k = 0;   // diffuse reflections, random draws (events)
     bool reflected = false;
     for (unsigned seg = 0; seg < params.bounces + 16; ++seg) {
-      optixTraverse(params.gas, o, d, 1e-5f, FLT_MAX, 0.f, OptixVisibilityMask(1), params.rayFlags, 0, 1, 0);
-      if (!optixHitObjectIsHit()) { if (reflected) row[sky_bin(d) * params.nc] += w * weight; break; }
-      const Slot sl = *reinterpret_cast<const Slot*>(optixHitObjectGetSbtDataPointer());
+      const HitObj ho = rt_trace(o, d, 1e-5f, FLT_MAX, params.rayFlags);
+      if (!ho.hit()) { if (reflected) row[sky_bin(d) * params.nc] += w * weight; break; }
+      const Slot sl = ho.slot();
       Hit h;
-      if (!hit_triangle(h)) break;
-      if (seg == 0 && own_plane(h, d, n)) { o = through(h); continue; }   // the first segment passes the sensor's own plane
+      if (!hit_triangle(ho, h)) break;
+      if (seg == 0 && own_plane(ho, h, d, n)) { o = through(h); continue; }   // the first segment passes the sensor's own plane
       if ((sl.flags & (kSlotThin | kSlotTwin)) == kSlotThin && h.front == ((sl.flags & kSlotInward) != 0)) { o = through(h); continue; }   // exit face
       const bool mirror = (sl.flags & kSlotGlass) != 0;
       float T = sl.tau, R = sl.rho;   // opaque: tau 0 (every slot with --transmission off)
@@ -313,6 +361,3 @@ extern "C" __global__ void __raygen__bounce() {
     }
   }
 }
-
-extern "C" __global__ void __miss__ms() {}         // never invoked (optixTraverse without shader invocation)
-extern "C" __global__ void __closesthit__ch() {}   // ditto; the SBT needs the records

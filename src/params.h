@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Commons-Clause-1.0
-// Launch parameters and hit-record data shared by the OptiX device program (trace_dev.cu) and the host (gpu.cu, run.cpp).
+// Launch parameters and hit-record data shared by the device programs (trace_dev.cu, both backends) and the host (gpu.cu,
+// run.cpp).
 #pragma once
 #include <vector_types.h>
 
@@ -23,14 +24,22 @@ constexpr unsigned char kLabelPass = 255;
 constexpr unsigned kMaxPanes = 16;
 constexpr unsigned char kViewGlazed = 0x80;
 
+// Ray flags (Params::rayFlags, gpu_ray_flags): OptiX's own values, so the OptiX backend passes them through (trace_dev.cu
+// asserts it); the CUDA backend reads the same bits.
+enum : unsigned {
+  kRayNoAnyhit = 1,       // every triangle opaque: no transmittance (OPTIX_RAY_FLAG_DISABLE_ANYHIT)
+  kRayFirstHit = 4,       // end at the first hit found, not the closest (OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT)
+  kRayCullBack = 16,      // back faces (the side the vertices wind clockwise from) are never hit (..._CULL_BACK_FACING_TRIANGLES)
+};
+
 struct Params {
-  unsigned long long gas; // OptixTraversableHandle
+  unsigned long long gas; // OptiX: the OptixTraversableHandle; CUDA: the device address of the scene's BVH (bvh.h), 0 = empty
   const float3* P;        // sensor origins of this launch (device, already offset by i0)
   const float3* N;        // sensor normals
   const float3* D;        // direction table
   unsigned nDir;
   unsigned nc;            // sensors in the chunk (row stride of bits / bytes)
-  unsigned rayFlags;      // OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT [| DISABLE_ANYHIT] [| CULL_BACK_FACING_TRIANGLES]
+  unsigned rayFlags;      // kRayFirstHit [| kRayNoAnyhit] [| kRayCullBack]
   unsigned pad;
   unsigned* bits;         // __raygen__bits: word-major bits[w*nc + i], bit k of word w = direction w*32+k visible
   unsigned char* bytes;   // __raygen__bytes (any-hit on): transmittance bytes[d*nc + i], 255 = 1
@@ -58,6 +67,7 @@ struct Params {
   unsigned nS, back;      // sides per element; the one side is the back (seeds)
   unsigned vground;       // the virtual ground plane at z = groundZ (recentred) ends downward rays
   float groundZ;
+  const Slot* slots;      // CUDA backend: the Slot per slot word (OptiX reads its hit records instead); last, in both TUs
 };
 
 #ifdef __CUDACC__

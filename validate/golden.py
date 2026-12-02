@@ -6,6 +6,7 @@ rays.npy.depth.npy; `check` must reproduce every file byte for byte.
   uv run python -I golden.py record [--exe PATH] [--force]           # once, on main: -> _out/golden/<case>/ + views/<case>/
   uv run python -I golden.py record --views [--exe PATH] [--force]   # only the views cases -> _out/golden/views/<case>/
   uv run python -I golden.py check [--exe PATH] [--views]            # rerun into a temp dir, list every differing file, exit 1
+  uv run python -I golden.py parity [--exe PATH] [--views]           # rerun on the CUDA backend, compare with tolerance (below)
 
 --exe is daylight.exe; the views cases run views.exe beside it (or --views-exe PATH) and are skipped when there is none.
 Cases: the fixture scenes (fixtures.py runs first when its output is missing; usd_xform is converted by the Python
@@ -15,9 +16,14 @@ a plain .dmesh input and a generated 1.28M-triangle heightfield (hills) that spa
 --bounces 1. VARIANTS must give the bytes of their base case; one runs when `daylight --help` lists the
 flags it needs, else it is reported as skipped. The slot-block .dmesh (header word 1, uint16 face % 3 after the
 indices) needs no flag: older readers ignore the word and the trailing bytes. VIEWS_CASES run views on the fixtures with
-its default jitter (seeded: the same bytes every run) unless a case turns it off."""
+its default jitter (seeded: the same bytes every run) unless a case turns it off.
+parity: the cases on the CUDA ray tracing backend (DAYLIGHT_BACKEND=cuda) against the goldens (OptiX), where rays the float
+error decides may differ: per file at most 1e-4 of the bits / classes (bits.npy, rays.npy) and 0.2 % of the numbers
+off by more than 1e-4 relative (+1e-6); text files token by token, numbers so. compare.py and views.py hold both backends
+to Radiance; this shows how far they are from each other."""
 import argparse
 import json
+import os
 import shutil
 import struct
 import subprocess
@@ -140,11 +146,11 @@ def mesh_args(scene, fmt, tmp):
     return args
 
 
-def run(exe, args, d):
+def run(exe, args, d, env=None):
     """exe <args> --out out.npy with d (created) as the working directory -> '' or the error."""
     d.mkdir(parents=True)
     r = subprocess.run([str(exe)] + args + ['--out', 'out.npy'], cwd=d, capture_output=True, text=True, errors='replace',
-                       check=False)
+                       check=False, env=env)
     return f'{exe.stem} exit {r.returncode}: {r.stderr.strip()[-500:]}' if r.returncode else ''
 
 
@@ -160,7 +166,35 @@ def why(a, b):
     return f'{n} of {x.size} values differ' + (f', max |diff| {np.abs(x - y).max():.3g}' if x.dtype.kind == 'f' else '')
 
 
-def compare(gold, new):
+def near(a, b):
+    """parity: '' when the files agree within the parity tolerances, else how they differ."""
+    if a.suffix != '.npy':
+        ta, tb = a.read_text().split(), b.read_text().split()
+        if len(ta) != len(tb):
+            return f'{len(ta)} -> {len(tb)} tokens'
+        num = lambda t: float(t.strip('[]{},:"'))
+        bad = 0
+        for p, q in zip(ta, tb):
+            if p != q:
+                try:
+                    bad += not abs(num(p) - num(q)) <= 1e-4 * abs(num(p)) + 1e-6
+                except ValueError:
+                    return f'text: {p!r} -> {q!r}'
+        return f'{bad} of {len(ta)} numbers off' if bad > 0.002 * len(ta) else ''
+    x, y = np.load(a), np.load(b)
+    if x.shape != y.shape or x.dtype != y.dtype:
+        return f'{x.dtype} {x.shape} -> {y.dtype} {y.shape}'
+    if x.dtype.kind == 'f':
+        off = int((~(np.abs(x - y) <= 1e-4 * np.abs(x) + 1e-6) & ~((x == y) | (np.isnan(x) & np.isnan(y)))).sum())
+        return f'{off} of {x.size} values off' if off > 0.002 * x.size else ''
+    if x.dtype == np.uint32:   # bits
+        off = int(np.unpackbits((x ^ y).view(np.uint8)).sum())
+        return f'{off} of {32 * x.size} bits differ' if off > 1e-4 * 32 * x.size else ''
+    off = int((x != y).sum())
+    return f'{off} of {x.size} values differ' if off > 1e-4 * x.size else ''
+
+
+def compare(gold, new, same=None):
     """-> one line per file that differs between a golden case directory and a new run (missing files included)."""
     if not gold.is_dir():
         return [f'no golden {gold.name}: record first']
@@ -170,13 +204,16 @@ def compare(gold, new):
         if not (a.exists() and b.exists()):
             out.append(f'{f}: only in {"the golden" if a.exists() else "the new run"}')
         elif a.read_bytes() != b.read_bytes():
-            out.append(f'{f}: {why(a, b)}')
+            if same is None:
+                out.append(f'{f}: {why(a, b)}')
+            elif d := same(a, b):
+                out.append(f'{f}: {d}')
     return out
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    ap.add_argument('cmd', choices=['record', 'check'])
+    ap.add_argument('cmd', choices=['record', 'check', 'parity'])
     ap.add_argument('--exe', default=str(HERE.parent / 'build' / 'RelWithDebInfo' / 'daylight.exe'))
     ap.add_argument('--views-exe', help='views.exe for the views cases (default: beside --exe)')
     ap.add_argument('--views', action='store_true', help='only the views cases (record: replaces _out/golden/views/ alone)')
@@ -198,7 +235,7 @@ def main():
     tmp, t0 = Path(tempfile.mkdtemp(prefix='golden_')), time.perf_counter()
     # (name, base case, scene, mesh format, flags, exe); views cases are named views/<case>
     jobs = [] if a.views else [(n, n, s, f, args, exe) for n, (s, f, args) in CASES.items()]
-    if a.cmd == 'check':
+    if a.cmd != 'record':
         for f in (GOLD / 'recorded.txt', GOLD / 'views' / 'recorded.txt'):
             if f.exists():
                 print(f'goldens of {f.read_text().strip()}')
@@ -229,10 +266,10 @@ def main():
         shutil.rmtree(tmp)
         print(f'{len(jobs)} cases -> {root}, {time.perf_counter() - t0:.0f} s')
         return 0
-    bad = 0
+    bad, env = 0, ({**os.environ, 'DAYLIGHT_BACKEND': 'cuda'} if a.cmd == 'parity' else None)
     for name, base, scene, fmt, args, x in jobs:
-        err = run(x, mesh_args(scene, fmt, tmp) + args, tmp / name)
-        diffs = [err] if err else compare(GOLD / base, tmp / name)
+        err = run(x, mesh_args(scene, fmt, tmp) + args, tmp / name, env)
+        diffs = [err] if err else compare(GOLD / base, tmp / name, near if env else None)
         bad += bool(diffs)
         print(f'{"DIFF" if diffs else "ok  "} {name}' + (f' (= {base})' if base != name else ''))
         for line in diffs:

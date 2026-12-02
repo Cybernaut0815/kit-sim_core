@@ -147,5 +147,9 @@ bool run(const std::vector<SimulationMesh>& meshes, const Weather* weather, cons
 // The same over views (SimulationMesh::name and SimulationMesh::sensor are ignored: the view's count). Running out of host memory fails
 // the run with "out of memory: ..." naming the stage, never the process.
 bool run(const std::vector<SimulationMeshView>& meshes, const Weather* weather, const Options& opt, Result& out, std::string& err);
+// The ray tracing backend this process's runs use, once the first run with rays has started the GPU: "optix", or
+// "cuda (OptiX: <why not>)" (environment DAYLIGHT_BACKEND=auto|optix|cuda, unset = auto: OptiX when it starts); "" before
+// that; "error: <why>" when the GPU did not start. Any thread may ask.
+std::string gpu_backend_name();
 
 }  // namespace daylight

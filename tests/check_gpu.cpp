@@ -89,8 +89,89 @@ static bool hits_box(float3 o, float3 d, double lo, double hi) {
   return t0 <= t1;
 }
 
+// The two ray tracing backends on one scene, when both start (an OptiX build on an RTX machine): random boxes on a 2 km
+// ground quad, sensors lying in it (the own-plane walks) and on the boxes' walls; visibility bits, transmittance bytes
+// with one porous slot, views' classes and distances (360, the directions behind a sensor not traced, as views does for
+// sensors on blocking meshes). They agree but for rays the float error decides (grazing a box's edge or face): at most
+// 1e-5 of the rays (bytes: by more than 1); distances where the classes agree to 1e-5 + 1 mm: each backend meets the 2 km
+// quad within 2^-22 x its extent (own_plane's tolerance).
+static size_t popc(uint32_t x) { size_t c = 0; for (; x; x &= x - 1) ++c; return c; }
+static void check_backends() {
+  std::string err;
+  Gpu* a = gpu_init(err, "optix");
+  if (!a) { std::printf("info: backends: no OptiX to compare the CUDA backend with (%s)\n", err.c_str()); return; }
+  Gpu* b = gpu_init(err, "cuda");
+  CHECK(b != nullptr);
+  if (!b) { gpu_destroy(a); return; }
+  Tris t;
+  quad(t, f3(-1000, -1000, 0), f3(1000, -1000, 0), f3(1000, 1000, 0), f3(-1000, 1000, 0));
+  Sensors s;
+  uint32_t seed = 42;
+  const auto rnd = [&] { seed = seed * 1664525u + 1013904223u; return (seed >> 8) * (1.0 / 16777216.0); };
+  for (int k = 0; k < 800; ++k) {   // base heights differ: no coplanar overlaps (ties a backend may break either way)
+    const double x = 300 * rnd(), y = 300 * rnd(), w = 2 + 8 * rnd(), d = 2 + 8 * rnd(), h = 3 + 27 * rnd(), z = 0.1 + 0.5 * rnd();
+    const uint32_t sl = k % 4 == 0 ? 1 : 0;
+    quad(t, f3(x, y, z), f3(x, y + d, z), f3(x + w, y + d, z), f3(x + w, y, z), sl);
+    quad(t, f3(x, y, z + h), f3(x + w, y, z + h), f3(x + w, y + d, z + h), f3(x, y + d, z + h), sl);
+    quad(t, f3(x, y, z), f3(x, y, z + h), f3(x, y + d, z + h), f3(x, y + d, z), sl);
+    quad(t, f3(x + w, y, z), f3(x + w, y + d, z), f3(x + w, y + d, z + h), f3(x + w, y, z + h), sl);
+    quad(t, f3(x, y, z), f3(x + w, y, z), f3(x + w, y, z + h), f3(x, y, z + h), sl);
+    quad(t, f3(x, y + d, z), f3(x, y + d, z + h), f3(x + w, y + d, z + h), f3(x + w, y + d, z), sl);
+    if (k < 300) { s.p.push_back(f3(x + w + 0.01, y + d / 2, z + h / 2)); s.n.push_back(f3(1, 0, 0)); }   // on the +x wall
+  }
+  for (int i = 0; i < 48; ++i)
+    for (int j = 0; j < 48; ++j) { s.p.push_back(f3(6.17 * i + 0.3, 6.17 * j + 0.2, 0)); s.n.push_back(f3(0, 0, 1)); }   // in the ground
+  std::vector<float3> D;
+  for (int r = 0; r < 8; ++r)
+    for (int j = 0; j < 24; ++j) {
+      const double alt = (3 + 11.5 * r) * kPi / 180, az = 2 * kPi * (j + 0.37 * r) / 24;
+      D.push_back(f3(std::cos(alt) * std::sin(az), std::cos(alt) * std::cos(az), std::sin(alt)));
+    }
+  for (int j = 0; j < 32; ++j) D.push_back(unit(std::sin(0.2 * j), std::cos(0.2 * j), -0.3));   // downward, for the wall sensors
+  D.push_back(f3(0, 0, 1));
+  const size_t n = s.p.size(), nd = D.size();
+  std::vector<Slot> slots(2);
+  slots[1].tau = 0.5f;
+  std::vector<uint8_t> label(t.i.size());
+  for (size_t k = 0; k < label.size(); ++k) label[k] = uint8_t(2 + k % 3);
+  std::vector<uint32_t> bitsA, bitsB;
+  std::vector<uint8_t> bytesA, bytesB, clsA, clsB;
+  std::vector<float> distA, distB;
+  std::vector<float> rowSin;
+  for (int r = 0; r < 18; ++r) { rowSin.push_back(float(std::sin((80 - 10 * r) * kPi / 180))); rowSin.push_back(float(std::sin((90 - 10 * r) * kPi / 180))); }
+  ViewLaunch v;
+  v.nAz = 36; v.nEl = 18; v.az0 = 0; v.dAz = 10; v.rowSin = rowSin.data(); v.world = true; v.cull = true; v.jitter = false; v.vground = false;
+  for (Gpu* g : {a, b}) {
+    const bool A = g == a;
+    size_t launch = 0;
+    CHECK(gpu_build(*g, t, slots, err) && gpu_set_slots(*g, slots, err) && gpu_set_scene(*g, s, D, err));
+    CHECK(gpu_trace(*g, 0, n, gpu_ray_flags(false, false), err) && gpu_download_bits(*g, n, A ? bitsA : bitsB, err));
+    CHECK(gpu_trace(*g, 0, n, gpu_ray_flags(false, true), err) && gpu_download_bytes(*g, n, A ? bytesA : bytesB, err));
+    CHECK(gpu_set_labels(*g, label, err) && gpu_view(*g, 0, n, gpu_bounce_flags(false), v, launch, err) &&
+          gpu_download_view(*g, n, A ? clsA : clsB, A ? distA : distB, err));
+  }
+  size_t bitsOff = 0, bytesOff = 0, clsOff = 0, distOff = 0, open = 0;
+  for (size_t k = 0; k < bitsA.size(); ++k) { bitsOff += popc(bitsA[k] ^ bitsB[k]); open += popc(bitsA[k]); }
+  for (size_t k = 0; k < bytesA.size(); ++k) bytesOff += std::abs(int(bytesA[k]) - int(bytesB[k])) > 1;
+  for (size_t k = 0; k < clsA.size(); ++k) {
+    if (clsA[k] != clsB[k]) { ++clsOff; continue; }
+    const float da = distA[k], db = distB[k];
+    if (!(da == db || std::fabs(da - db) <= 1e-5f * std::fabs(da) + 1e-3f)) ++distOff;
+  }
+  const double rays = double(n * nd), vrays = double(clsA.size());
+  std::printf("info: backends: %zu sensors x %zu directions (%zu open), OptiX vs CUDA: bits %zu, bytes %zu, view classes %zu, "
+              "distances %zu off of %.0f view rays\n", n, nd, open, bitsOff, bytesOff, clsOff, distOff, vrays);
+  CHECK(open > rays / 20);
+  CHECK(double(bitsOff) <= 1e-5 * rays && double(bytesOff) <= 1e-5 * rays);
+  CHECK(double(clsOff) <= 1e-5 * vrays && double(distOff) <= 1e-5 * vrays);
+  if (!err.empty()) std::printf("backends: last error: %s\n", err.c_str());
+  gpu_destroy(a);
+  gpu_destroy(b);
+}
+
 int check_gpu(const char* testsDir) {
   check_glass();
+  check_backends();
   std::string err;
   Gpu* g = gpu_init(err);
   if (!g) { std::printf("skip: no CUDA device (%s)\n", err.c_str()); return failures; }

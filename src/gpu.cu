@@ -1,22 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Commons-Clause-1.0
-// OptiX host side (context, pipeline from the embedded OptiX-IR, SBT, compacted GAS, TDR-safe sub-launches of the
-// visibility, the reflected-light and the views pass) and the plain CUDA reduce / series / views kernels. Everything runs
-// on the legacy default stream with synchronous copies.
+// The ray tracing backends' host side and the plain CUDA reduce / series / views kernels. OptiX (built with
+// DAYLIGHT_OPTIX, and it starts): context, pipeline from the embedded OptiX-IR, SBT, compacted GAS; else the CUDA BVH
+// (bvh.cpp builds it on the host, trace_cuda.cu traces it). Shared: the TDR-safe sub-launches of the visibility, the
+// reflected-light and the views pass. Everything runs on the legacy default stream with synchronous copies.
 // ponytail: one stream + synchronous D2H; double-buffer the series copy if it ever exceeds ~1 s per 1e6 sensors.
 #include "internal.h"
 #include "params.h"
 #include <cuda_runtime.h>
+#if DAYLIGHT_OPTIX
 #include <optix.h>
 #include <optix_function_table_definition.h>
 #include <optix_stubs.h>
 #include <optix_stack_size.h>
 #include "trace_optixir.h"
+#endif
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 
 namespace daylight {
 
 struct Gpu {
+#if DAYLIGHT_OPTIX
   OptixDeviceContext ctx = nullptr;
   OptixModule module = nullptr;
   OptixProgramGroup pg[6] = {};                     // raygen bits, bytes, bounce, view, miss, hitgroup
@@ -24,8 +30,10 @@ struct Gpu {
   OptixShaderBindingTable sbt[4] = {};              // per raygen (kBits, kBytes, kBounce, kView); the same miss and hit records
   char hdr[6][OPTIX_SBT_RECORD_HEADER_SIZE] = {};   // packed headers of pg (the hitgroup's for every slot's record)
   unsigned maxSbt = 0;                              // OPTIX_DEVICE_PROPERTY_LIMIT_MAX_SBT_RECORDS_PER_GAS
-  OptixTraversableHandle gas = 0;
+#endif
+  unsigned long long gas = 0;                       // OptiX: the traversable; CUDA: dGas's address (bvh.h); 0 = no scene
   void *dGas = nullptr, *dSbt = nullptr; size_t sbtCap = 0;
+  Slot* dSlots = nullptr; size_t slotsCap = 0;      // CUDA: the Slot per slot word (gpu_set_slots)
   Params* dParams = nullptr;
   float3 *dP = nullptr, *dN = nullptr, *dD = nullptr;
   size_t nSensors = 0, nDir = 0, nWords = 0;
@@ -42,15 +50,39 @@ struct Gpu {
   void* dLabel = nullptr;                            // views: class per triangle (gpu_set_labels), null: none
   cudaEvent_t ev[2] = {};
   GpuStats stats;
+  bool optix = false;                                // the backend: OptiX, else the CUDA BVH
+  std::string why;                                   // ... why not OptiX (gpu_backend)
 };
 
-enum { kBits, kBytes, kBounce, kView };   // raygen programs: pg / sbt index
 constexpr unsigned kViewClasses = 3 + 16;  // sky, ground, obstruction, 16 target groups
 static size_t view_dist(size_t n) { return (n + 255) & ~size_t(255); }   // offset of the distances after n class bytes
 
 #define CU(call) do { cudaError_t e_ = (call); if (e_ != cudaSuccess) { err = std::string(#call) + ": " + cudaGetErrorString(e_); return false; } } while (0)
+#if DAYLIGHT_OPTIX
 #define OX(call) do { OptixResult r_ = (call); if (r_ != OPTIX_SUCCESS) { err = std::string(#call) + ": " + optixGetErrorString(r_); return false; } } while (0)
 #define OXL(call) do { OptixResult r_ = (call); if (r_ != OPTIX_SUCCESS) { err = std::string(#call) + ": " + optixGetErrorString(r_) + "\n" + log; return false; } } while (0)
+#endif
+
+// One launch of raygen prog over nx x ny launch indices with p, timed by the GPU events into ms (the params copy before
+// the first event, so not in the trace time).
+static bool trace_launch(Gpu& g, int prog, Params& p, size_t nx, size_t ny, float& ms, std::string& err) {
+#if DAYLIGHT_OPTIX
+  if (g.optix) {
+    CU(cudaMemcpy(g.dParams, &p, sizeof p, cudaMemcpyHostToDevice));
+    CU(cudaEventRecord(g.ev[0]));
+    OX(optixLaunch(g.pipeline, 0, reinterpret_cast<CUdeviceptr>(g.dParams), sizeof(Params), &g.sbt[prog], unsigned(nx), unsigned(ny), 1));
+  } else
+#endif
+  {
+    p.slots = g.dSlots;
+    if (!cuda_rt_params(p, err)) return false;
+    CU(cudaEventRecord(g.ev[0]));
+    if (!cuda_rt_launch(prog, nx, ny, err)) return false;
+  }
+  CU(cudaEventRecord(g.ev[1])); CU(cudaEventSynchronize(g.ev[1]));
+  CU(cudaEventElapsedTime(&ms, g.ev[0], g.ev[1]));
+  return true;
+}
 
 static bool grow(void** p, size_t* cap, size_t bytes, std::string& err) {   // device buffer, grown as needed
   if (bytes <= *cap) return true;
@@ -274,12 +306,10 @@ __global__ void k_view(unsigned nc, unsigned K, unsigned nAz, const unsigned cha
 }
 
 // ------------------------------------------------------------------ init / destroy
-static bool init(Gpu& g, std::string& err) {
-  int n = 0;
-  if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { err = "no CUDA device"; return false; }
-  CU(cudaFree(0));   // creates the primary context (device 0 or CUDA_VISIBLE_DEVICES) before optixInit
+#if DAYLIGHT_OPTIX
+static bool init_optix(Gpu& g, std::string& err) {
   const OptixResult r = optixInit();
-  if (r != OPTIX_SUCCESS) { err = std::string("optixInit failed (driver too old or nvoptix.dll missing): ") + optixGetErrorString(r); return false; }
+  if (r != OPTIX_SUCCESS) { err = std::string("optixInit failed (driver too old, or nvoptix.dll / libnvoptix.so.1 missing): ") + optixGetErrorString(r); return false; }
   OptixDeviceContextOptions co = {};
   OX(optixDeviceContextCreate(nullptr, &co, &g.ctx));
   OX(optixDeviceContextGetProperty(g.ctx, OPTIX_DEVICE_PROPERTY_LIMIT_MAX_SBT_RECORDS_PER_GAS, &g.maxSbt, sizeof g.maxSbt));
@@ -314,36 +344,66 @@ static bool init(Gpu& g, std::string& err) {
   unsigned trav = 0, state = 0, cont = 0;
   OX(optixUtilComputeStackSizes(&ss, 1, 0, 0, &trav, &state, &cont));
   OX(optixPipelineSetStackSize(g.pipeline, trav, state, cont, 1));
-
   for (int k = 0; k < 6; ++k) OX(optixSbtRecordPackHeader(g.pg[k], g.hdr[k]));
+  return true;
+}
+static void destroy_optix(Gpu& g) {
+  if (g.pipeline) optixPipelineDestroy(g.pipeline);
+  for (OptixProgramGroup& p : g.pg) if (p) { optixProgramGroupDestroy(p); p = nullptr; }
+  if (g.module) optixModuleDestroy(g.module);
+  if (g.ctx) optixDeviceContextDestroy(g.ctx);
+  g.pipeline = nullptr; g.module = nullptr; g.ctx = nullptr;
+}
+#endif
+
+// The backend: want = auto (OptiX when it starts, else the CUDA BVH, the reason kept), optix or cuda.
+static bool init(Gpu& g, const char* backend, std::string& err) {
+  int n = 0;
+  if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { err = "no CUDA device"; return false; }   // first: tests skip on it
+  const char* env = backend ? backend : std::getenv("DAYLIGHT_BACKEND");
+  const std::string want = env && *env ? env : "auto";
+  if (want != "auto" && want != "optix" && want != "cuda") { err = "DAYLIGHT_BACKEND=" + want + ": expected auto, optix or cuda"; return false; }
+  CU(cudaFree(0));   // creates the primary context (device 0 or CUDA_VISIBLE_DEVICES) before optixInit
   CU(cudaMalloc(reinterpret_cast<void**>(&g.dParams), sizeof(Params)));
   CU(cudaEventCreate(&g.ev[0])); CU(cudaEventCreate(&g.ev[1]));
+#if DAYLIGHT_OPTIX
+  if (want == "cuda") g.why = "DAYLIGHT_BACKEND=cuda";
+  else if (init_optix(g, g.why)) g.optix = true;
+  else { destroy_optix(g); if (want == "optix") { err = g.why; return false; } }
+#else
+  if (want == "optix") { err = "DAYLIGHT_BACKEND=optix: this build has no OptiX (DAYLIGHT_OPTIX=OFF)"; return false; }
+  g.why = "this build has no OptiX";
+#endif
   return gpu_set_slots(g, {Slot{}}, err);   // one opaque slot until a scene brings its own
 }
 
-Gpu* gpu_init(std::string& err) {
+Gpu* gpu_init(std::string& err, const char* backend) {
   Gpu* g = new Gpu;
-  if (init(*g, err)) return g;
+  if (init(*g, backend, err)) return g;
   gpu_destroy(g);
   return nullptr;
 }
 
+std::string gpu_backend(const Gpu& g) { return g.optix ? "optix" : "cuda (OptiX: " + g.why + ")"; }
+
 void gpu_destroy(Gpu* g) {
   if (!g) return;
-  if (g->pipeline) optixPipelineDestroy(g->pipeline);
-  for (OptixProgramGroup p : g->pg) if (p) optixProgramGroupDestroy(p);
-  if (g->module) optixModuleDestroy(g->module);
-  if (g->ctx) optixDeviceContextDestroy(g->ctx);
-  for (void* p : {g->dGas, g->dSbt, (void*)g->dParams, (void*)g->dP, (void*)g->dN, (void*)g->dD, g->dVis, g->dDc, g->dScratch, g->dOut, g->dView, g->dLabel}) cudaFree(p);
+#if DAYLIGHT_OPTIX
+  destroy_optix(*g);
+#endif
+  for (void* p : {g->dGas, g->dSbt, (void*)g->dSlots, (void*)g->dParams, (void*)g->dP, (void*)g->dN, (void*)g->dD, g->dVis, g->dDc, g->dScratch, g->dOut, g->dView, g->dLabel}) cudaFree(p);
   for (cudaEvent_t e : g->ev) if (e) cudaEventDestroy(e);
   delete g;
 }
 
 // ------------------------------------------------------------------ scene
-// Device bytes a build of nTris triangles over nVerts vertices peaks at (the inputs, OptiX's temp and uncompacted output
-// at once; then the output and its compacted copy), from OptiX's own estimate of the counts: no buffer is touched.
+// Device bytes a build of nTris triangles over nVerts vertices peaks at, from the counts alone: no buffer is touched.
+// OptiX: the inputs, its temp and uncompacted output at once, then the output and its compacted copy (OptiX's own
+// estimate). CUDA: the scene (built on the host), at most bvh_bytes.
 size_t gpu_build_bytes(Gpu& g, size_t nVerts, size_t nTris, bool slotted, std::string& err) {
   if (!nTris) return 0;
+  if (!g.optix) return bvh_bytes(nTris);
+#if DAYLIGHT_OPTIX
   unsigned flag = OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;   // flags do not change the sizes
   OptixBuildInput bi = {};
   bi.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
@@ -363,6 +423,10 @@ size_t gpu_build_bytes(Gpu& g, size_t nVerts, size_t nTris, bool slotted, std::s
   if (r != OPTIX_SUCCESS) { err = std::string("optixAccelComputeMemoryUsage: ") + optixGetErrorString(r); return SIZE_MAX; }
   const size_t inputs = nVerts * sizeof(float3) + nTris * (sizeof(uint3) + (slotted ? sizeof(uint32_t) : 0));
   return std::max(inputs + sz.tempSizeInBytes + sz.outputSizeInBytes, 2 * sz.outputSizeInBytes);
+#else
+  (void)nVerts; (void)slotted; (void)err;
+  return 0;
+#endif
 }
 
 // Frees the per-run device buffers: the chunk buffers (visibility, reflected-light rows, reduce scratch and outputs, views'
@@ -380,15 +444,22 @@ void gpu_trim(Gpu& g, bool sensors) {
   }
 }
 
+// CUDA: the scene built on the host (bvh.cpp), one upload; buildMs = the wall time of both.
+static bool build_cuda(Gpu& g, const Tris& t, const std::vector<Slot>& slots, bool slotted, std::string& err) {
+  const auto t0 = std::chrono::steady_clock::now();
+  std::vector<float4> blob;
+  if (!bvh_build(t, slots, slotted, blob, err)) return false;
+  const size_t bytes = blob.size() * sizeof(float4);
+  if (!upload(&g.dGas, blob.data(), bytes, err)) return false;
+  g.gas = reinterpret_cast<unsigned long long>(g.dGas);
+  g.stats.gasBytes = bytes; g.stats.buildTempBytes = 0; g.stats.buildOutputBytes = bytes;
+  g.stats.buildMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  return true;
+}
+
+#if DAYLIGHT_OPTIX
 // tmp[0..4] = verts, indices, build temp, uncompacted output, slot per triangle; the caller frees whatever is left.
-// Per-triangle SBT offsets only when a slot transmits or perSlot: they grow the GAS ~18 % and cost ~6 % GRays/s
-// (--bench), and with every slot opaque (and, for the bounce pass, of one rho) one record behaves the same.
-static bool build(Gpu& g, const Tris& t, const std::vector<Slot>& slots, bool perSlot, void** tmp, std::string& err) {
-  if (!t.slot.empty() && (t.slot.size() != t.i.size() || std::any_of(t.slot.begin(), t.slot.end(), [&](uint32_t s) { return s >= slots.size(); }))) {
-    err = "gpu_build: a triangle's slot has no Slot"; return false;
-  }
-  const bool slotted = perSlot || std::any_of(slots.begin(), slots.end(), [](const Slot& s) { return s.tau > 0; });
-  if (slotted && t.slot.size() != t.i.size()) { err = "gpu_build: per-slot records need a slot per triangle"; return false; }
+static bool build_optix(Gpu& g, const Tris& t, const std::vector<Slot>& slots, bool slotted, void** tmp, std::string& err) {
   if (slotted && slots.size() > g.maxSbt) { err = std::to_string(slots.size()) + " optics slots exceed the GPU's " + std::to_string(g.maxSbt) + " per scene"; return false; }
   if (!upload(&tmp[0], t.v.data(), t.v.size() * sizeof(float3), err) || !upload(&tmp[1], t.i.data(), t.i.size() * sizeof(uint3), err) ||
       (slotted && !upload(&tmp[4], t.slot.data(), t.slot.size() * sizeof(uint32_t), err))) return false;
@@ -445,6 +516,22 @@ static bool build(Gpu& g, const Tris& t, const std::vector<Slot>& slots, bool pe
   g.stats.buildMs += ms;
   return true;
 }
+#endif
+
+// Per-triangle slots (OptiX: SBT offsets) only when a slot transmits or perSlot: they grow the GAS ~18 % and cost ~6 %
+// GRays/s (--bench), and with every slot opaque (and, for the bounce pass, of one rho) one record behaves the same.
+static bool build(Gpu& g, const Tris& t, const std::vector<Slot>& slots, bool perSlot, void** tmp, std::string& err) {
+  if (!t.slot.empty() && (t.slot.size() != t.i.size() || std::any_of(t.slot.begin(), t.slot.end(), [&](uint32_t s) { return s >= slots.size(); }))) {
+    err = "gpu_build: a triangle's slot has no Slot"; return false;
+  }
+  const bool slotted = perSlot || std::any_of(slots.begin(), slots.end(), [](const Slot& s) { return s.tau > 0; });
+  if (slotted && t.slot.size() != t.i.size()) { err = "gpu_build: per-slot records need a slot per triangle"; return false; }
+#if DAYLIGHT_OPTIX
+  if (g.optix) return build_optix(g, t, slots, slotted, tmp, err);
+#endif
+  (void)tmp;
+  return build_cuda(g, t, slots, slotted, err);
+}
 
 bool gpu_build(Gpu& g, const Tris& t, const std::vector<Slot>& slots, std::string& err, bool perSlot) {
   cudaFree(g.dGas); g.dGas = nullptr; g.gas = 0; g.stats.gasBytes = 0;
@@ -457,6 +544,13 @@ bool gpu_build(Gpu& g, const Tris& t, const std::vector<Slot>& slots, std::strin
 }
 
 bool gpu_set_slots(Gpu& g, const std::vector<Slot>& slots, std::string& err) {
+  if (!g.optix) {   // CUDA: the plain array the slot words index
+    const std::vector<Slot> s = slots.empty() ? std::vector<Slot>{Slot{}} : slots;
+    if (!grow(reinterpret_cast<void**>(&g.dSlots), &g.slotsCap, s.size() * sizeof(Slot), err)) return false;
+    CU(cudaMemcpy(g.dSlots, s.data(), s.size() * sizeof(Slot), cudaMemcpyHostToDevice));
+    return true;
+  }
+#if DAYLIGHT_OPTIX
   struct alignas(OPTIX_SBT_RECORD_ALIGNMENT) Rec { char header[OPTIX_SBT_RECORD_HEADER_SIZE]; Slot s; };
   std::vector<Rec> rec(5 + std::max<size_t>(1, slots.size()));   // the four raygens, miss, one hit record per slot
   for (size_t k = 0; k < rec.size(); ++k) {
@@ -472,10 +566,13 @@ bool gpu_set_slots(Gpu& g, const std::vector<Slot>& slots, std::string& err) {
     s.missRecordBase = base + 4 * sizeof(Rec);     s.missRecordStrideInBytes = sizeof(Rec);     s.missRecordCount = 1;
     s.hitgroupRecordBase = base + 5 * sizeof(Rec); s.hitgroupRecordStrideInBytes = sizeof(Rec); s.hitgroupRecordCount = unsigned(rec.size() - 5);
   }
+#endif
   return true;
 }
 
+#if DAYLIGHT_OPTIX
 static_assert(sizeof(OptixTraversableHandle) == sizeof(unsigned long long), "GasSlot::gas holds an OptixTraversableHandle");
+#endif
 GasSlot gpu_detach(Gpu& g) {
   GasSlot s{g.dGas, g.gas, g.stats.gasBytes};
   g.dGas = nullptr; g.gas = 0; g.stats.gasBytes = 0;
@@ -498,7 +595,7 @@ bool gpu_set_scene(Gpu& g, const Sensors& s, const std::vector<float3>& dirs, st
 // ------------------------------------------------------------------ trace / reduce / series
 bool gpu_trace(Gpu& g, size_t i0, size_t nc, unsigned rayFlags, std::string& err) {
   if (i0 + nc > g.nSensors) { err = "gpu_trace: sensor range exceeds the scene"; return false; }
-  g.bytes = !(rayFlags & OPTIX_RAY_FLAG_DISABLE_ANYHIT);   // any-hit runs: fractional transmittance needs bytes
+  g.bytes = !(rayFlags & kRayNoAnyhit);   // any-hit runs: fractional transmittance needs bytes
   if (!grow(&g.dVis, &g.visCap, g.bytes ? g.nDir * nc : g.nWords * nc * sizeof(unsigned), err)) return false;
   g.i0 = i0;
   if (nc == 0 || g.nWords == 0) return true;
@@ -516,12 +613,9 @@ bool gpu_trace(Gpu& g, size_t i0, size_t nc, unsigned rayFlags, std::string& err
     // params.nc is the row stride of the whole chunk; the sub-launch writes its slice bits[w*nc + done + i] / bytes[d*nc + done + i].
     unsigned* bits = g.bytes ? nullptr : static_cast<unsigned*>(g.dVis) + done;
     unsigned char* bytes = g.bytes ? static_cast<unsigned char*>(g.dVis) + done : nullptr;
-    const Params p = {g.gas, g.dP + i0 + done, g.dN + i0 + done, g.dD, (unsigned)g.nDir, (unsigned)nc, rayFlags, 0, bits, bytes};
-    CU(cudaMemcpy(g.dParams, &p, sizeof p, cudaMemcpyHostToDevice));
-    CU(cudaEventRecord(g.ev[0]));
-    OX(optixLaunch(g.pipeline, 0, reinterpret_cast<CUdeviceptr>(g.dParams), sizeof(Params), &g.sbt[g.bytes ? kBytes : kBits], (unsigned)n, (unsigned)g.nWords, 1));
-    CU(cudaEventRecord(g.ev[1])); CU(cudaEventSynchronize(g.ev[1]));
-    float ms = 0; CU(cudaEventElapsedTime(&ms, g.ev[0], g.ev[1]));
+    Params p = {g.gas, g.dP + i0 + done, g.dN + i0 + done, g.dD, (unsigned)g.nDir, (unsigned)nc, rayFlags, 0, bits, bytes};
+    float ms = 0;
+    if (!trace_launch(g, g.bytes ? kBytes : kBits, p, n, g.nWords, ms, err)) return false;
     g.stats.traceMs += ms; g.stats.rays += n * g.nDir; g.stats.launches++;
     done += n;
     const double want = double(n) * targetMs / std::max<double>(ms, 1e-3);
@@ -554,11 +648,8 @@ bool gpu_bounce(Gpu& g, size_t i0, size_t nc, unsigned rayFlags, const Bounce& b
     if (b.cancel && b.cancel->load()) { err = "cancelled"; return false; }
     n = std::min<size_t>(n, b.M - done);
     p.s0 = unsigned(done); p.s1 = unsigned(done + n);
-    CU(cudaMemcpy(g.dParams, &p, sizeof p, cudaMemcpyHostToDevice));
-    CU(cudaEventRecord(g.ev[0]));
-    OX(optixLaunch(g.pipeline, 0, reinterpret_cast<CUdeviceptr>(g.dParams), sizeof(Params), &g.sbt[kBounce], (unsigned)nc, 1, 1));
-    CU(cudaEventRecord(g.ev[1])); CU(cudaEventSynchronize(g.ev[1]));
-    float ms = 0; CU(cudaEventElapsedTime(&ms, g.ev[0], g.ev[1]));
+    float ms = 0;
+    if (!trace_launch(g, kBounce, p, nc, 1, ms, err)) return false;
     g.stats.bounceMs += ms; g.stats.paths += n * nc; g.stats.bounceLaunches++;
     done += n;
     const double want = double(n) * 100 / std::max<double>(ms, 1e-3);
@@ -595,11 +686,8 @@ bool gpu_view(Gpu& g, size_t i0, size_t nc, unsigned rayFlags, const ViewLaunch&
     const size_t m = std::min(n, nc - done);
     p.P = g.dP + i0 + done; p.N = g.dN + i0 + done; p.i0 = unsigned(i0 + done);
     p.cls = reinterpret_cast<unsigned char*>(b) + done; p.dist = reinterpret_cast<float*>(b + view_dist(nc * K)) + done;
-    CU(cudaMemcpy(g.dParams, &p, sizeof p, cudaMemcpyHostToDevice));
-    CU(cudaEventRecord(g.ev[0]));
-    OX(optixLaunch(g.pipeline, 0, reinterpret_cast<CUdeviceptr>(g.dParams), sizeof(Params), &g.sbt[kView], (unsigned)m, (unsigned)nWords, 1));
-    CU(cudaEventRecord(g.ev[1])); CU(cudaEventSynchronize(g.ev[1]));
-    float ms = 0; CU(cudaEventElapsedTime(&ms, g.ev[0], g.ev[1]));
+    float ms = 0;
+    if (!trace_launch(g, kView, p, m, nWords, ms, err)) return false;
     g.stats.traceMs += ms; g.stats.rays += m * K; g.stats.launches++;
     done += m;
     const double want = double(m) * 40 / std::max<double>(ms, 1e-3);
@@ -737,12 +825,9 @@ bool gpu_download_view(Gpu& g, size_t nc, std::vector<uint8_t>& cls, std::vector
 GpuStats gpu_stats(const Gpu& g) { return g.stats; }
 
 unsigned gpu_ray_flags(bool cullBackfaces, bool translucent) {
-  return OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | (translucent ? 0u : OPTIX_RAY_FLAG_DISABLE_ANYHIT) |
-         (cullBackfaces ? OPTIX_RAY_FLAG_CULL_BACK_FACING_TRIANGLES : 0u);
+  return kRayFirstHit | (translucent ? 0u : kRayNoAnyhit) | (cullBackfaces ? kRayCullBack : 0u);
 }
 
-unsigned gpu_bounce_flags(bool cullBackfaces) {
-  return OPTIX_RAY_FLAG_DISABLE_ANYHIT | (cullBackfaces ? OPTIX_RAY_FLAG_CULL_BACK_FACING_TRIANGLES : 0u);
-}
+unsigned gpu_bounce_flags(bool cullBackfaces) { return kRayNoAnyhit | (cullBackfaces ? kRayCullBack : 0u); }
 
 }  // namespace daylight

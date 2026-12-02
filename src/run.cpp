@@ -9,6 +9,7 @@
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <mutex>
 #include <new>
 
 namespace daylight {
@@ -41,6 +42,8 @@ struct Resident {
   std::vector<Scene> parked;
 };
 Resident& resident() { static Resident r; return r; }
+std::mutex backendMu;   // gpu_backend_name: read from any thread
+std::string backendName;
 
 // ponytail: a guess at what the driver and OptiX allocate beside our own buffers during a build or a run; measure it if
 // builds that "fit" still fail
@@ -65,6 +68,11 @@ bool npy_write_header(std::FILE* f, size_t rows, size_t cols, const char* descr)
   return true;
 }
 
+std::string gpu_backend_name() {
+  std::lock_guard<std::mutex> lock(backendMu);
+  return backendName;
+}
+
 bool scene_acquire(const std::vector<SimulationMeshView>& meshes, const std::function<bool(size_t)>& blocks, const std::vector<Slot>& slots,
                    bool slotted, const std::string& key, int residentScenes, const std::atomic<bool>* cancel, Gpu** gpu, Scene& s,
                    Result& out, const char*& stage, std::string& err) {
@@ -77,7 +85,12 @@ bool scene_acquire(const std::vector<SimulationMeshView>& meshes, const std::fun
   if (reuse) { s = installed ? R.cur : *parkedAt(); s.gas = GasSlot{}; }
   if (!gpu) return true;   // a run without rays: no GPU, nothing to install
   if (cancel && cancel->load()) { err = "cancelled"; return false; }
-  if (!R.gpu && !(R.gpu = gpu_init(err))) return false;
+  if (!R.gpu) {
+    R.gpu = gpu_init(err);
+    std::lock_guard<std::mutex> lock(backendMu);
+    backendName = R.gpu ? gpu_backend(*R.gpu) : "error: " + err;
+    if (!R.gpu) return false;
+  }
   Gpu* g = *gpu = R.gpu;
   if (installed) return true;
   // park the installed keyed scene when more than one may stay resident (the insert first: if it throws, the installed
@@ -694,6 +707,7 @@ static bool run_daylight(const std::vector<SimulationMeshView>& meshes, const We
     out.stats.gasBytes = st1.gasBytes;
     if (opt.verbose) {
       GpuStats st = gpu_stats(*g);
+      std::fprintf(stderr, "info: ray tracing: %s\n", gpu_backend(*g).c_str());
       std::fprintf(stderr, "info: GAS %.1f MB build %.0f ms, %zu launches, %.3g rays in %.0f ms (%.2f GRays/s)\n",
                    st.gasBytes / 1048576.0, st.buildMs, st.launches, static_cast<double>(st.rays), st.traceMs,
                    st.traceMs > 0 ? static_cast<double>(st.rays) / st.traceMs / 1e6 : 0.0);

@@ -1,0 +1,6 @@
+# Files Linux tools read as they are. Podman's Windows client splits .containerignore at LF alone: with CRLF no
+# pattern matches.
+.containerignore text eol=lf
+Containerfile text eol=lf
+*.sh text eol=lf
+*.map text eol=lf

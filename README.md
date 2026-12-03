@@ -1,10 +1,12 @@
 # kit-sim_core
 
 GPU simulation core for meshes: rays from every face or point of the analysed meshes, traced through the whole model
-on NVIDIA RT cores with OptiX 9. Two tools share one library, `daylightcore` (mesh readers, sensors, mesh roles, the
-OptiX pipeline and the resident scenes): **daylight**, annual daylight and solar simulation, and **views**, view
+on NVIDIA RT cores with OptiX 9, or in plain CUDA where OptiX is not to be had (containers on WSL2, drivers without
+it; [Build](#build)). Two tools share one library, `daylightcore` (mesh readers, sensors, mesh roles, the ray tracing
+backends and the resident scenes): **daylight**, annual daylight and solar simulation, and **views**, view
 analysis. Both run as CLIs (`daylight.exe`, `views.exe`), from C++, through the C ABI `daylight_c.dll` and in-process
-from C#, Python and TypeScript / JavaScript; browsers reach daylight through the web app's server.
+from C#, Python and TypeScript / JavaScript, on Windows and on Linux; browsers reach both through the web app's
+server.
 
 ## Tools
 
@@ -125,8 +127,8 @@ The first in-process run pays the GPU start (the CUDA context and the OptiX pipe
 
 | | needs |
 |---|---|
-| to build the core | VS 2022 (MSVC 14.44), CUDA 12.6 (at its default path, as the presets name it), the OptiX SDK 9.0 headers (`OPTIX_INSTALL_DIR`, default `C:/ProgramData/NVIDIA Corporation/OptiX SDK 9.0.0`; the runtime is in the driver), CMake 3.27+, git (FetchContent pulls earcut.hpp, and LightUSD for the USD build) |
-| to run | Windows 10/11 x64, an NVIDIA GPU of compute capability 7.5 or newer (Turing and later: GTX 16, RTX 20-50, A100, H100; RT cores make it fast, without them OptiX runs on the CUDA cores), an NVIDIA driver R570+ (OptiX 9.0) and the Microsoft VC++ 2015-2022 x64 runtime |
+| to build the core | Windows: VS 2022 (MSVC 14.44), CUDA 12.6 (at its default path, as the presets name it). Linux: gcc 13, CUDA 12.x with `nvcc` on the `PATH`, Ninja. Both: CMake 3.27+, git (FetchContent pulls earcut.hpp, and LightUSD for the USD build), and for the OptiX backend the OptiX SDK 9.0 headers (`OPTIX_INSTALL_DIR`, default `C:/ProgramData/NVIDIA Corporation/OptiX SDK 9.0.0` or the environment's `OptiX_INSTALL_DIR`; the runtime is in the driver). Without them the build has the CUDA backend alone |
+| to run | Windows 10/11 x64 or Linux x64 (glibc 2.39, Ubuntu 24.04), an NVIDIA GPU of compute capability 7.5 or newer (Turing and later: GTX 16, RTX 20-50, A100, H100) and its driver; for the OptiX backend a driver R570+ with its OptiX library (OptiX 9.0). On Windows also the Microsoft VC++ 2015-2022 x64 runtime |
 | the bindings | C#: the .NET 9 SDK; Python: uv (Python >= 3.10, numpy, usd-core); TypeScript / JavaScript: Node >= 20 (>= 22.18 runs the `.ts` sources) and npm |
 
 Nothing from the CUDA toolkit or the OptiX SDK is needed to run: cudart is linked statically and OptiX ships in the
@@ -135,6 +137,8 @@ driver. The same exe runs on every such card without a rebuild ([performance.md]
 ```
 cmake --preset vs2022 && cmake --build --preset release && ctest --preset release           # build/RelWithDebInfo/
 cmake --preset vs2022-usd && cmake --build --preset release-usd && ctest --preset release-usd   # + USD input
+cmake --preset vs2022-cuda && cmake --build --preset release-cuda && ctest --preset release-cuda   # no OptiX SDK: build-cuda/
+cmake --preset linux && cmake --build --preset linux-release && ctest --preset linux-release       # Linux: build/RelWithDebInfo/
 cd bindings/python && uv sync && uv run python -m daylight.check                            # Python (usd-core, numpy)
 cd bindings/ts && npm install && npm run build && npm test                                  # TypeScript + JavaScript
 dotnet run --project bindings/csharp/check -f net9.0                                        # C# (also -f net48)
@@ -148,25 +152,45 @@ static library, both tools) and the examples `example_cpp.exe` and `example_c.ex
 `75-real;75-virtual`: native code for Turing, portable PTX for every newer card; `-DDAYLIGHT_CUDA_ARCHITECTURES=...`
 overrides it). The default build has no USD / glTF dependency.
 
+**Two ray tracing backends in one binary.** `src/trace_dev.cu` holds the ray logic once and is compiled twice: to
+OptiX-IR for the RT cores, and as plain CUDA kernels (`src/trace_cuda.cu`) over a BVH of our own, built on the host
+with [tinybvh](third_party/tinybvh) and traversed in `src/rt_cuda.cuh`. A process picks one when it starts the GPU:
+
+| `DAYLIGHT_BACKEND` (environment) | backend |
+|---|---|
+| unset or `auto` | OptiX when it is built in and starts, else CUDA |
+| `optix` | OptiX, or the run fails with the reason |
+| `cuda` | CUDA |
+
+`-v` names it (`info: ray tracing: optix`, or `cuda (OptiX: <why not>)`), and so does `daylight::gpu_backend_name()`.
+The CUDA backend needs nothing but CUDA: it is what runs in containers on WSL2, on drivers without the OptiX
+library and in builds without the SDK (`-DDAYLIGHT_OPTIX=OFF`; `AUTO`, the default, builds OptiX in when `optix.h` is
+found; `ON` insists). Both give the same results up to rays that graze an edge within float error
+([validation.md](docs/validation.md)); OptiX is the faster one on RTX cards ([performance.md](docs/performance.md)).
+On Linux the tools are `daylight` and `views`, the library `libdaylight_c.so`.
+
 ## Deployment
 
-Windows only today. To ship: the exes or `daylight_c.dll` (the CUDA runtime linked in); the target machine needs a
-supported GPU, the NVIDIA driver and the VC++ runtime (installed, or its DLLs beside them;
+To ship: the exes or `daylight_c.dll` / `libdaylight_c.so` (the CUDA runtime linked in); the target machine needs a
+supported GPU and the NVIDIA driver, on Windows also the VC++ runtime (installed, or its DLLs beside them;
 [c-abi.md](docs/c-abi.md#loading-the-dll)).
 
-- **Containers on Windows** (Podman, Docker: Linux containers on WSL2) cannot run it: NVIDIA's WSL driver has no
-  OptiX. On driver 621.01 `C:\Windows\System32\lxss\lib\libnvoptix.so.1` is a loader stub without
-  `optixQueryFunctionTable`, and NVIDIA gives no date for OptiX on WSL; re-check after driver updates. Windows
-  containers have no CUDA.
-- **A Linux GPU host** (Podman or Docker with the NVIDIA Container Toolkit) is the container path, after a port: about
-  50 lines for the core, its CLIs and `libdaylight_c.so` (MSVC-only CMake flags, `-fPIC`, a Linux preset,
-  `_ftelli64`, TBB for the parallel loops, the C ABI's locale guard), about 160 with the bindings, tests, `validate/`
-  and docs (library and exe names, paths), and about 170 in the web app's server (its Win32 process and browser
-  layer). The host needs an NVIDIA driver R570+ with its GL libraries (OptiX's `libnvoptix.so.1` ships there;
-  compute-only installs lack it), CDI (`nvidia-ctk cdi generate`, then `podman run --device nvidia.com/gpu=all`) and
-  a Turing or newer GPU. Not tried yet: there is no Linux GPU machine here.
+- **Containers.** The [Containerfile](Containerfile) builds the CLIs and `libdaylight_c.so` on NVIDIA's CUDA base
+  image (`podman build -t kit-sim-core .`, then `podman run --rm --device nvidia.com/gpu=all -v ./models:/data
+  kit-sim-core daylight /data/site.obj ...`; Docker: `--gpus all`). The host needs the NVIDIA Container Toolkit
+  (Podman: `nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`, again after every driver update). The web app's
+  server has images of its own, with and without the web app.
+- **Which backend a container gets.** CUDA reaches every GPU container, so the CUDA backend always runs. OptiX also
+  needs the driver's `libnvoptix.so.1` and `libnvidia-rtcore.so` inside the container, which exist only on a Linux host
+  with the full driver (they ship with its GL libraries): Docker mounts them when `NVIDIA_DRIVER_CAPABILITIES` includes
+  `graphics`, Podman when the CDI spec lists them. Containers on Windows (Podman or Docker on WSL2) never get them:
+  NVIDIA's WSL driver has only a loader stub of `libnvoptix.so.1` (driver 621.01; NVIDIA gives no date for OptiX on
+  WSL), so there `auto` falls back to CUDA and `-v` says why. Windows containers have no CUDA at all.
+- **Status.** The Linux build is checked on Ubuntu 24.04 (gcc 13.3, CMake 3.28, CUDA 12.6; OptiX off and on with the
+  headers of [NVIDIA/optix-dev](https://github.com/NVIDIA/optix-dev)) without a GPU; a run on a Linux GPU or in a
+  container is still to be done.
 - Before offering it to third parties as a hosted service, check the OptiX SDK and NVIDIA driver licences (the SDK
-  asks for notice before commercial use).
+  and the optix-dev headers ask for notice before commercial use) and the licence of NVIDIA's container images.
 
 ## Documentation
 

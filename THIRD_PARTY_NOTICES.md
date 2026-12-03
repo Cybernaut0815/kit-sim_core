@@ -102,11 +102,48 @@ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
 THIS SOFTWARE.
 ```
 
-## NVIDIA OptiX SDK headers
+## tinybvh -- BVH builder of the CUDA ray tracing backend (vendored in third_party/tinybvh, commit 58439ef)
 
-The OptiX API headers are NVIDIA proprietary (DesignWorks licence) and are NOT redistributed with this project: the
-build reads them from an installed OptiX SDK (OPTIX_INSTALL_DIR). The OptiX runtime (nvoptix.dll) is part of the
-NVIDIA display driver.
+The headers are included unchanged by src/bvh.cpp, which builds the tree on the host. The traversal on the GPU
+(src/rt_cuda.cuh) is this project's own code.
+
+```
+MIT License
+
+Copyright (c) 2024 Jacco Bikker
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## NVIDIA OptiX SDK headers (optional: only builds with the OptiX backend)
+
+The OptiX API headers are NVIDIA proprietary (NVIDIA's SDK licence, DesignWorks: it asks for notice to NVIDIA before
+commercial use) and are NOT redistributed with this project: the build reads them from an installed OptiX SDK
+(OPTIX_INSTALL_DIR), and the container builds fetch them at build time from https://github.com/NVIDIA/optix-dev (tag
+v9.0.0, the same licence); no image keeps them. The OptiX runtime (nvoptix.dll, libnvoptix.so.1) is part of the
+NVIDIA display driver. A build with -DDAYLIGHT_OPTIX=OFF uses none of this.
+
+## NVIDIA CUDA container images (the Containerfiles' base images)
+
+The images built from the Containerfile here and in the web app's repository start from docker.io/nvidia/cuda, which
+NVIDIA distributes under the NVIDIA Deep Learning Container License; the CUDA runtime linked into the binaries falls
+under the CUDA Toolkit EULA (its redistributable part).
 
 ## Run-time dependencies of the bindings (imported, not redistributed)
 

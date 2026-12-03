@@ -33,10 +33,10 @@ for a group ([views.md](views.md#mesh-roles)). daylight's location and time: `--
 
 ## Semantics
 
-- **Separate arrays per mesh in, one scene inside.** Every mesh (one `.dmesh` / `daylight::SimulationMesh`, one OBJ group,
-  one USD prim) keeps its own points and indices. Internally all occluding triangles go into one OptiX acceleration
-  structure and all sensors into one array; results come back in input order and the manifest `meshes` ranges
-  (`Result::ranges`) map rows back to meshes.
+- **Separate arrays per mesh in, one scene inside.** Every mesh (one `.dmesh` / `daylight::SimulationMesh`, one OBJ
+  group, one USD prim) keeps its own points and indices. Internally all occluding triangles go into one acceleration
+  structure (OptiX's, or the CUDA backend's BVH) and all sensors into one array; results come back in input order and
+  the manifest `meshes` ranges (`Result::ranges`) map rows back to meshes.
 - **Sensor meshes block by default.** A sensor mesh is also an occluder (self-shading, like the analysed geometry in
   a Radiance scene); `--no-self-occlude` leaves sensor meshes out of the acceleration structure. An element never
   blocks its own rays: the ray origin is nudged along the normal (Waechter-Binder), hits closer than 1e-5 m are
@@ -53,8 +53,8 @@ for a group ([views.md](views.md#mesh-roles)). daylight's location and time: `--
   non-positive cosine against its normal are never traced and contribute nothing. No sensor is dropped; every element
   gets a row, even one looking into a wall (then 0).
 - **`--cull-backfaces`.** Occluder triangles whose front side faces away from the ray are ignored, decided per ray
-  inside the RT-core traversal (OptiX ray flag); nothing is pre-filtered on the host. Default: triangles block from
-  both sides, as Radiance black plastic.
+  inside the traversal (an OptiX ray flag on the RT cores, the same test in the CUDA backend); nothing is pre-filtered
+  on the host. Default: triangles block from both sides, as Radiance black plastic.
 - **`--on faces` vs `--on vertices`.** Faces: one element per polygon (quads and n-gons are one element each),
   sensor at the centroid, direction the face normal. Vertices: one element per point, direction the area-weighted
   mean of the adjacent face normals (a point shared by faces of several meshes belongs to each mesh's output).

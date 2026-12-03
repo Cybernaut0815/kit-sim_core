@@ -138,19 +138,23 @@ Every example, in every language, and `examples/run.ps1`, which runs them all: [
 
 ## Loading the DLL
 
-- x64 only. Needs the NVIDIA driver (`nvcuda.dll`, `nvoptix.dll`) and the Visual C++ 2015-2022 x64 runtime
-  (`msvcp140.dll`, `msvcp140_atomic_wait.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`; Python from python.org lacks
-  `msvcp140.dll`: install the redistributable or copy them beside the DLL). No CUDA toolkit DLL: the CUDA runtime is
-  linked in.
+- x64 only. Needs the NVIDIA driver (`nvcuda.dll`, and `nvoptix.dll` for the OptiX backend) and the Visual C++ 2015-2022
+  x64 runtime (`msvcp140.dll`, `msvcp140_atomic_wait.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`; Python from
+  python.org lacks `msvcp140.dll`: install the redistributable or copy them beside the DLL). No CUDA toolkit DLL: the
+  CUDA runtime is linked in.
 - C#: next to the managed `Daylight.dll`, or `DAYLIGHT_DLL`. Python: `DAYLIGHT_DLL`, next to the package, or
   `<repo>/build/RelWithDebInfo/`. Node: `init(path)`, `DAYLIGHT_DLL` or the same build folder. Each loads it by
   absolute path.
-- Never unload it (`FreeLibrary`): the static CUDA runtime does not support unloading; process exit is fine.
+- Linux: the library is `libdaylight_c.so` (`build/RelWithDebInfo/`, exports only `dl_*`). It needs the driver's
+  `libcuda.so.1` (and `libnvoptix.so.1` for the OptiX backend), glibc 2.39 and libstdc++ of gcc 13. The bindings look
+  for that name in the same places.
+- Never unload it (`FreeLibrary`, `dlclose`): the static CUDA runtime does not support unloading; process exit is fine.
 
 ## Limits
 
-Windows only (MSVC build). One GPU run at a time per process. Paths are opened in the ANSI code page: a host that
-passes UTF-8 strings (C#, Node, Python `str`) reaches only ASCII paths in flags; Python passes an `os.PathLike` in the
-ANSI code page. A failed `dl_mesh_create` / `dl_mesh_load` / `dl_control_create` returns NULL with the message but no
-status (the bindings report 1 for bad arrays, 2 for files and memory). No call releases the GPU memory before the
-process exits.
+Windows (MSVC) and Linux (gcc 13; the library and `tests/c_abi.c` build there, and the bindings carry the Linux file
+name, but none of it has run on a Linux GPU yet). One GPU run at a time per process. On Windows paths are opened in the
+ANSI code page: a host that passes UTF-8 strings (C#, Node, Python `str`) reaches only ASCII paths in flags; Python
+passes an `os.PathLike` in the ANSI code page. On Linux paths are the bytes given. A failed `dl_mesh_create` /
+`dl_mesh_load` / `dl_control_create` returns NULL with the message but no status (the bindings report 1 for bad arrays,
+2 for files and memory). No call releases the GPU memory before the process exits.

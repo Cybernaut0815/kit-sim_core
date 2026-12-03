@@ -39,6 +39,24 @@ unobstructed share next to Ladybug's LB View Percent (types 0, 2, 3), printed on
 the same against an analytic host model of axis-aligned scenes, plus the rules, chunking, jitter and resident-scene
 labels; `golden.py` keeps 6 views cases byte for byte.
 
+## The CUDA backend (`DAYLIGHT_BACKEND=cuda`)
+
+The gates above ran on OptiX; the CUDA backend passes the same ones. It shares the ray programs with OptiX
+(`src/trace_dev.cu`) and differs only in the intersector (`src/rt_cuda.cuh`: a watertight triangle test, so no ray
+leaks between two triangles of a surface), so its results are OptiX's except for rays that graze an edge or a vertex
+within float error, where either answer is right.
+
+| check | result on the CUDA backend |
+|---|---|
+| ctest | every GPU test a second time with `DAYLIGHT_BACKEND=cuda` (`check_cuda`, `cli_smoke*_cuda`, `views_smoke*_cuda`, `c_abi_cuda`) |
+| `tests/check_gpu.cpp` (ctest `check`) | both backends in one process on one scene (800 random boxes on a 2 km ground, 2604 sensors, one porous slot): visibility bits, transmittance bytes, view classes and distances may differ on 1e-5 of the rays; measured 0 of 1.7 M view rays |
+| `validate/compare.py all`, `validate/views.py all` | the Radiance gates above, 0 hard failures |
+| `validate/golden.py parity` | the 47 daylight and 7 views cases against the OptiX goldens: bit and class arrays differ in <= 1e-4 of their entries, float arrays by <= 2e-3 of their sum (sum of differences over sum of values), text files in <= 0.2 % of their numbers |
+
+The largest difference: `tests/box.obj` with sensors on its vertices, 1.2e-3 of the sum (23 of 121 sensors lie on
+edges, where the two intersectors decide a tie differently); the box fixture's bit array differs in 1 ray of 473,600.
+The OptiX goldens stay byte for byte (`golden.py check`).
+
 | check | reference | result |
 |---|---|---|
 | ray classes and distances, 10 cases | rtrace + the host's virtual ground | 100.000 % in class and distance in every case (worst distance 0.32 x its tolerance) |

@@ -7,7 +7,11 @@ src/mesh.cpp     OBJ + .dmesh readers, triangulation, sensors, mesh names (--opt
 src/solar.cpp    NOAA sun, EPW, clear sky, steps          src/sky.cpp   patches, gendaymtx + sun.c ports
 src/run.cpp      daylight: composition, weights, chunk loop, dumps; the scene, admission and sensors both tools use
 src/views.cpp    views: field, grid + cell weights, target labels, chunk loop, columns, ray dump
-src/gpu.cu       OptiX host + CUDA kernels                src/trace_dev.cu  OptiX raygens (bits, bytes, bounce, view)
+src/gpu.cu       host of both backends + CUDA kernels     src/trace_dev.cu  raygens (bits, bytes, bounce, view), once
+                 for both backends: compiled to OptiX-IR, and by src/trace_cuda.cu as CUDA kernels (their launch too)
+src/rt_cuda.cuh  the CUDA backend's traversal + watertight triangle test (what the RT cores do, in software)
+src/bvh.cpp, .h  its BVH: built on the host with third_party/tinybvh (vendored, MIT), one device allocation
+src/glibc_daylight.h  Linux: glibc's `int daylight` (<time.h>) against namespace daylight
 src/cli.cpp      CLI flags, weather / time rules, manifests of both tools (shared with servers)
 src/main.cpp     both CLIs (format dispatch, output, --bench scenes): daylight.exe, and views.exe with VIEWS_CLI
 src/daylight_c.h the C ABI (daylight_c.dll)       src/c_api.cpp  its implementation: main.cpp's run over mesh handles
@@ -20,6 +24,8 @@ bindings/ts      three.js / glTF -> .dmesh, CLI wrapper, runRemote, vertex colou
 examples/        a program per way in, both tools each: cli/ (PowerShell), cpp/ and c/ (CMake targets and ctests
                  example_cpp, example_c), csharp/, python/, typescript/, javascript/; run.ps1 runs them all
 validate/        Python harness + ingest benchmark
+cmake/           embed.cmake (OptiX-IR into the binary), daylight_c.map (Linux: libdaylight_c.so exports only dl_*)
+Containerfile    the CLIs and libdaylight_c.so on NVIDIA's CUDA base image (README, Deployment)
 docs/            the tools: daylight.md, views.md; the ways in: api.md, then cpp.md, c-abi.md, csharp.md, python.md,
                  javascript.md, examples.md; input.md, modes.md, results-on-meshes.md, validation.md, performance.md
 ```

@@ -9,8 +9,9 @@ and the scene of meshes that are run again, stay resident between runs. Plain C 
 
 ## Setup
 
-Build (Windows x64): VS 2022, CUDA 12.6, the OptiX SDK 9.0 headers (`OPTIX_INSTALL_DIR`), CMake 3.27+ (see the
-[README](../README.md#build)).
+Build: Windows x64 with VS 2022 or Linux x64 with gcc 13 and Ninja, CUDA 12.6, CMake 3.27+, and for the OptiX backend
+the OptiX SDK 9.0 headers (`OPTIX_INSTALL_DIR`; without them the build has the CUDA backend alone). See the
+[README](../README.md#build).
 
 ```
 cmake --preset vs2022 && cmake --build --preset release && ctest --preset release
@@ -30,11 +31,17 @@ target_link_options(app PRIVATE /NODEFAULTLIB:libcmt)  # cudart_static pulls the
 - The library is built with the `/MD` runtime (CMake's default, `MultiThreaded$<$<CONFIG:Debug>:Debug>DLL`); link the
   host the same way. Added with `add_subdirectory`, the repo builds the library, the CLIs, the C ABI and registers its
   ctests; the examples are built only when the repo is the top-level project.
-- `DAYLIGHT_CUDA_ARCHITECTURES` (default `75-real;75-virtual`) sets the GPU code of `src/gpu.cu`; the OptiX programs
-  are compiled once for compute 7.5 and embedded.
-- To run: an NVIDIA GPU of compute capability 7.5 or newer (Turing and later), driver R570+ (OptiX 9.0 ships in it)
-  and the VC++ 2015-2022 x64 runtime. The CUDA runtime is linked in: the host needs no CUDA toolkit or OptiX SDK DLL.
-- Environment: `CUDA_VISIBLE_DEVICES` selects the GPU; nothing else (`DAYLIGHT_DLL` is for the bindings).
+- `DAYLIGHT_CUDA_ARCHITECTURES` (default `75-real;75-virtual`) sets the GPU code of `src/gpu.cu` and of the CUDA
+  backend (`src/trace_cuda.cu`); the OptiX programs are compiled once for compute 7.5 and embedded.
+- `DAYLIGHT_OPTIX` (`AUTO`, `ON`, `OFF`): `AUTO`, the default, builds the OptiX backend in when `optix.h` is found, `ON`
+  insists on it, `OFF` builds the CUDA backend alone (no SDK needed).
+- To run: an NVIDIA GPU of compute capability 7.5 or newer (Turing and later) and its driver (R570+ for the OptiX
+  backend: OptiX 9.0 ships in it), on Windows also the VC++ 2015-2022 x64 runtime. The CUDA runtime is linked in: the
+  host needs no CUDA toolkit or OptiX SDK DLL.
+- Environment: `CUDA_VISIBLE_DEVICES` selects the GPU. `DAYLIGHT_BACKEND` (`auto`, `optix`, `cuda`; unset = `auto`:
+  OptiX when it is built in and starts, else CUDA) picks the ray tracing backend, read once when the process starts the
+  GPU; `daylight::gpu_backend_name()` names the one in use (`optix`, or `cuda (OptiX: <why not>)`; empty before the
+  first run). Nothing else (`DAYLIGHT_DLL` is for the bindings).
 
 Inputs (`daylight.h`):
 

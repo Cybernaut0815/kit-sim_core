@@ -218,6 +218,7 @@ bool gpu_reduce_view(Gpu& g, size_t nc, const std::vector<double>& wRow, unsigne
 bool gpu_download_view(Gpu& g, size_t nc, std::vector<uint8_t>& cls, std::vector<float>& dist, std::string& err);   // [nc x K] each (transposed)
 struct GpuStats {
   double buildMs = 0, traceMs = 0, bounceMs = 0;
+  double maxLaunchMs = 0;   // the longest ray tracing launch so far (Windows resets a GPU that is busy for 2 s: TDR)
   size_t rays = 0, gasBytes = 0, launches = 0, paths = 0, bounceLaunches = 0;
   size_t buildTempBytes = 0, buildOutputBytes = 0;   // the last build's OptiX temp and uncompacted output
 };

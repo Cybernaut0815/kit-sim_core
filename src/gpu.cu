@@ -81,6 +81,7 @@ static bool trace_launch(Gpu& g, int prog, Params& p, size_t nx, size_t ny, floa
   }
   CU(cudaEventRecord(g.ev[1])); CU(cudaEventSynchronize(g.ev[1]));
   CU(cudaEventElapsedTime(&ms, g.ev[0], g.ev[1]));
+  g.stats.maxLaunchMs = std::max<double>(g.stats.maxLaunchMs, ms);
   return true;
 }
 
@@ -603,11 +604,14 @@ bool gpu_trace(Gpu& g, size_t i0, size_t nc, unsigned rayFlags, std::string& err
   // at least 1024. With any-hit a ray can cost thousands of opaque ones (a call per crossing, no early exit near tau 1):
   // byte mode starts at 2^13 threads (2^18 rays, about a full GPU: a thread traces its 32 directions in turn, so a
   // smaller launch is hardly shorter), never goes below that, aims at 30 ms and at most doubles.
-  // ponytail: the --bench boxes all at tau 1 take 0.29 s per 2^13 threads on the 2060, and sensors > ~60x costlier than
-  // the previous launch's can pass the TDR; split a thread's directions over launches if that shows up
+  // The CUDA backend starts at 2^11 threads: its crossings cost ~4x OptiX's, and a launch that leaves most of the
+  // GPU idle ends sooner (the --bench boxes all at tau 1 on a 2060 throttled to 300 MHz: 2.8 s per 2^13 threads, where
+  // OptiX took 0.63 s).
+  // ponytail: sensors > ~60x costlier than the previous launch's can pass the TDR; split a thread's directions over
+  // launches if that shows up
   const bool any = g.bytes;
   const double targetMs = any ? 30 : 150;
-  const size_t nMin = any ? std::max<size_t>(1, (size_t(1) << 13) / g.nWords) : 1024;
+  const size_t nMin = any ? std::max<size_t>(1, (size_t(1) << (g.optix ? 13 : 11)) / g.nWords) : 1024;
   size_t done = 0, n = std::min(any ? nMin : 4096, nc);
   while (done < nc) {
     // params.nc is the row stride of the whole chunk; the sub-launch writes its slice bits[w*nc + done + i] / bytes[d*nc + done + i].
@@ -631,11 +635,13 @@ bool gpu_bounce(Gpu& g, size_t i0, size_t nc, unsigned rayFlags, const Bounce& b
   if (!grow(&g.dDc, &g.dcCap, g.nBins * nc * sizeof(float), err)) return false;
   if (nc == 0) return true;
   CU(cudaMemset(g.dDc, 0, g.nBins * nc * sizeof(float)));
-  // Every launch runs the whole chunk over the samples [done, done + n): a path costs a few closest hits, varying with
-  // the scene and N, so n starts at 2^13 / nc samples, 1 to 64 (a thread's run in turn: about max(nc, 2^13) paths, at
-  // most 64 per sensor), aims at 100 ms, at most doubles.
-  // ponytail: the first launch is one path per sensor of a big chunk (~450k at sky density 1: 0.09 s at --bench's 5 M
-  // paths/s, the slowest measured); give launches a slice of the chunk's sensors if scenes 20x slower appear.
+  // Every round runs the whole chunk over the samples [done, done + n), in launches of m sensors: a path costs a few
+  // closest hits, varying with the scene and N, so n starts at 2^13 / nc samples, 1 to 64 (a thread's run in turn, at
+  // most 64 per sensor), and m at 2^14 sensors; a launch aims at 100 ms. While n is 1, m grows to the whole chunk
+  // (the usual case after the first round: one launch per round from then on) or shrinks, to 2^13 at least; then n
+  // grows, at most doubling. One sample of a whole chunk (~450k sensors at sky density 1) took 0.09 s on OptiX in
+  // --bench's box pile, the slowest scene measured, but seconds on the CUDA backend with the GPU throttled to 300 MHz.
+  // Rows do not depend on how sensors or samples are launched (see the raygen).
   // ponytail: one thread per sensor keeps the row sums ordered without atomics, so small chunks (sky density 4: 29k
   // sensors) idle the GPU in launch tails where path costs vary widely (--bench's boxes, not a city); give each thread a
   // slice of a sensor's samples, with per-slice rows summed in order, if that matters
@@ -644,16 +650,28 @@ bool gpu_bounce(Gpu& g, size_t i0, size_t nc, unsigned rayFlags, const Bounce& b
   p.gas = g.gas; p.P = g.dP + i0; p.N = g.dN + i0; p.nc = unsigned(nc); p.rayFlags = rayFlags;
   p.dc = static_cast<float*>(g.dDc); p.i0 = unsigned(i0); p.M = b.M; p.bounces = b.N; p.mf = unsigned(b.mf); p.nBins = unsigned(g.nBins);
   p.alpha = pa.alpha; p.cosN = float(std::cos(rad)); p.sinN = float(std::sin(rad));
-  for (size_t done = 0, n = std::clamp<size_t>((size_t(1) << 13) / nc, 1, 64); done < b.M;) {
-    if (b.cancel && b.cancel->load()) { err = "cancelled"; return false; }
+  const size_t mMin = std::min<size_t>(nc, size_t(1) << 13);
+  for (size_t done = 0, m = std::min<size_t>(nc, size_t(1) << 14), n = std::clamp<size_t>((size_t(1) << 13) / nc, 1, 64); done < b.M;) {
     n = std::min<size_t>(n, b.M - done);
     p.s0 = unsigned(done); p.s1 = unsigned(done + n);
-    float ms = 0;
-    if (!trace_launch(g, kBounce, p, nc, 1, ms, err)) return false;
-    g.stats.bounceMs += ms; g.stats.paths += n * nc; g.stats.bounceLaunches++;
+    double ms = 0;   // the longest launch of this round
+    for (size_t a = 0; a < nc; a += m) {
+      if (b.cancel && b.cancel->load()) { err = "cancelled"; return false; }
+      p.P = g.dP + i0 + a; p.N = g.dN + i0 + a; p.i0 = unsigned(i0 + a); p.dc = static_cast<float*>(g.dDc) + a;
+      float t = 0;
+      if (!trace_launch(g, kBounce, p, std::min(m, nc - a), 1, t, err)) return false;
+      g.stats.bounceMs += t; g.stats.bounceLaunches++;
+      ms = std::max<double>(ms, t);
+    }
+    g.stats.paths += n * nc;
     done += n;
-    const double want = double(n) * 100 / std::max<double>(ms, 1e-3);
-    n = std::max<size_t>(1, std::min<size_t>(2 * n, want > 1e9 ? size_t(1e9) : size_t(want)));
+    double more = 100 / std::max(ms, 1e-3);   // how much more work a launch may hold
+    if (n == 1 && (m < nc || more < 0.5)) {   // first in sensors, up to the whole chunk; the rest in samples
+      const size_t m1 = size_t(std::clamp(double(m) * more, double(mMin), double(nc)));
+      more *= double(m) / double(m1);
+      m = m1;
+    }
+    n = std::max<size_t>(1, std::min<size_t>(2 * n, more > 1e9 ? size_t(1e9) : size_t(double(n) * more)));
   }
   return true;
 }

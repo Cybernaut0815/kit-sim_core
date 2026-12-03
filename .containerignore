@@ -1,0 +1,9 @@
+# What a container build of this repo does not need (the context is about 5 GB with these).
+.git
+build*/
+validate/
+**/node_modules/
+**/bin/
+**/obj/
+**/__pycache__/
+**/.venv/

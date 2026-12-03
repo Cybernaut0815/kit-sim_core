@@ -11,9 +11,17 @@
 //   triangle that runs it from its lexicographically smaller vertex (consistently wound neighbours run it oppositely).
 //   ponytail: a ray exactly through a shared vertex takes every triangle there that owns both its edges at it (one for
 //   a quad's two triangles, not proven for any fan); count vertex crossings per fan if such rays matter
-// - traversal: BVH2 with both child boxes in the parent (bvh.h), a stack in local memory; first hit (any order, no child
-//   ordering) or closest (nearer child first, t shrinking); boxes tested in [tmin, t] widened by 4 ulps for float error.
-//   The stack holds 64 entries: bvh.cpp refuses deeper trees.
+// - traversal: BVH2 with both child boxes in the parent (bvh.h), a stack in local memory; the nearer child first, also
+//   for a first hit (a sensor among overlapping geometry finds its occluder close by: 40 % less time on the bench's
+//   box soup), t shrinking for the closest; boxes tested in [tmin, t] widened by 4 ulps for float error. The stack
+//   holds 64 entries: bvh.cpp refuses deeper trees.
+//   Measured on an RTX 2060 and not kept: an 8-wide BVH, compressed (Ylitie et al. 2017: fewer nodes per ray, but
+//   unpacking them costs more than it saves; 39 % slower on a city of separate boxes, 1.9 x and 3.2 x slower than
+//   this loop at 3 M and 12 M triangles) or with float boxes (closest hits 2 x slower); a 64-register cap, a higher
+//   SAH triangle cost and an fma box test (each within 3 %); a thread's 32 rays in one loop, a lane starting its next
+//   ray while the warp's others are on theirs (box soup 4.5 % faster, a city 4.5 % slower; with the Blocker no faster
+//   on the soup).
+// - first-hit rays test the triangle that blocked the thread's ray before, first (Blocker, rt::trace).
 #include "bvh.h"
 
 // The hit of rt_trace (closest, or first found): t, its triangle (vertices, prim, slot word), barycentrics of v1 / v2,
@@ -34,6 +42,10 @@ struct HitObj {
   __forceinline__ __device__ unsigned prim() const { return __float_as_uint(__ldg(&q[0].w)); }
   __forceinline__ __device__ float3 dir() const { return d; }
 };
+
+// What blocked a thread's first-hit ray before (see rt::trace): the triangle in the scene's order; ~0u: none, or the
+// ray before was not blocked by an opaque one.
+struct Blocker { unsigned tri = ~0u; };
 
 namespace rt {
 
@@ -111,8 +123,14 @@ enum Mode { kOcclude, kTransmit, kClosest };
 
 // M: kOcclude (first hit, every triangle opaque), kTransmit (first opaque hit; translucent crossings multiply T, a
 // product under 1/510 ends the ray as a hit), kClosest (every triangle opaque).
+// bl (first hit only): the thread's Blocker. The opaque triangle that blocked its ray before is tested first: a
+// thread's rays are neighbouring directions from one point, which a near or large occluder blocks in runs, and such a
+// ray costs one triangle instead of a walk down the tree (the bench's box soup: half the time). Any opaque hit blocks,
+// so the answer is the walk's, up to rays that graze the triangle's edge outside the boxes the walk would enter.
+// Where occluders are small or far the test mostly fails, a triangle for nothing: 2-4 % more time, measured. Ending
+// the asking after two failures in a row gave that back and cost the soup most of its gain.
 template <int M>
-static __forceinline__ __device__ HitObj trace(float3 o, float3 d, float tmin, float tmax, bool cull, float* T) {
+static __forceinline__ __device__ HitObj trace(float3 o, float3 d, float tmin, float tmax, bool cull, float* T, Blocker* bl = nullptr) {
   HitObj h;
   h.d = d;
   if (!params.gas) return h;
@@ -122,11 +140,28 @@ static __forceinline__ __device__ HitObj trace(float3 o, float3 d, float tmin, f
   const float4* tris = reinterpret_cast<const float4*>(base + hd.triOff);
   const Ray r(o, d);
   float tcur = tmax;
+  const bool ask = M != kClosest && bl;
+  if (ask) {
+    if (bl->tri != ~0u) {
+      const float4* q = tris + 3 * size_t(bl->tri);
+      const float4 a = __ldg(q), b = __ldg(q + 1), c = __ldg(q + 2);
+      const float3 v[3] = {make_float3(a.x, a.y, a.z), make_float3(b.x, b.y, b.z), make_float3(c.x, c.y, c.z)};
+      float t, b1, b2;
+      bool front, own;
+      if (tri(r, v, cull, t, b1, b2, front, own) && t >= tmin && t <= tcur) {
+        h.t = t; h.b1 = b1; h.b2 = b2; h.q = q; h.fr = front;
+        return h;
+      }
+    }
+    bl->tri = ~0u;   // until this ray's walk ends on an opaque triangle
+  }
   uint2 stack[64];   // (ref, count): count 0 = a node, else a leaf of count triangles from ref
   int sp = 0;
   uint2 cur = make_uint2(0, hd.nNodes ? 0u : hd.nTris);   // the root, or the one leaf of a small scene
   for (;;) {
-    if (cur.y == 0) {   // a node: enter its children the ray meets, the nearer first (closest) or the left
+    // Inner nodes until this ray is at a leaf: a warp's rays leave this loop together, so the triangle tests after it
+    // run with most of its lanes at work (the while-while loop of Aila & Laine 2009).
+    while (cur.y == 0) {   // a node: enter its children the ray meets, the nearer first
       const float4* nd = nodes + 4 * size_t(cur.x);
       const float4 a = __ldg(nd), b = __ldg(nd + 1), c = __ldg(nd + 2), e = __ldg(nd + 3);
       const float tl = r.box(make_float3(a.x, a.y, a.z), make_float3(b.x, b.y, b.z), tmin, tcur);
@@ -134,28 +169,32 @@ static __forceinline__ __device__ HitObj trace(float3 o, float3 d, float tmin, f
       const uint2 L = make_uint2(__float_as_uint(a.w), __float_as_uint(c.w)), R = make_uint2(__float_as_uint(b.w), __float_as_uint(e.w));
       const bool hl = tl < __int_as_float(0x7f800000), hr = tr < __int_as_float(0x7f800000);
       if (hl && hr) {
-        const bool rFirst = M == kClosest && tr < tl;
+        const bool rFirst = tr < tl;
         stack[sp++] = rFirst ? L : R;
         cur = rFirst ? R : L;
-        continue;
+      } else if (hl || hr) cur = hl ? L : R;
+      else {
+        if (sp == 0) return h;
+        cur = stack[--sp];
       }
-      if (hl || hr) { cur = hl ? L : R; continue; }
-    } else {
-      for (unsigned k = cur.x; k < cur.x + cur.y; ++k) {
-        const float4* q = tris + 3 * size_t(k);
-        const float4 a = __ldg(q), b = __ldg(q + 1), c = __ldg(q + 2);
-        const float3 v[3] = {make_float3(a.x, a.y, a.z), make_float3(b.x, b.y, b.z), make_float3(c.x, c.y, c.z)};
-        float t, b1, b2;
-        bool front, own;
-        if (!tri(r, v, cull, t, b1, b2, front, own) || !(t >= tmin && t <= tcur)) continue;
-        if (M == kTransmit && (__float_as_uint(b.w) & kTriTranslucent)) {
-          if (!own) continue;   // the other triangle on this edge crosses it
-          if (transmit(params.slots[__float_as_uint(b.w) & ~kTriTranslucent], Crossing{v, d, front}, *T)) continue;
-        }
-        h.t = t; h.b1 = b1; h.b2 = b2; h.q = q; h.fr = front;
-        if (M != kClosest) return h;
-        tcur = t;
+    }
+    for (unsigned k = cur.x; k < cur.x + cur.y; ++k) {
+      const float4* q = tris + 3 * size_t(k);
+      const float4 a = __ldg(q), b = __ldg(q + 1), c = __ldg(q + 2);
+      const float3 v[3] = {make_float3(a.x, a.y, a.z), make_float3(b.x, b.y, b.z), make_float3(c.x, c.y, c.z)};
+      float t, b1, b2;
+      bool front, own;
+      if (!tri(r, v, cull, t, b1, b2, front, own) || !(t >= tmin && t <= tcur)) continue;
+      if (M == kTransmit && (__float_as_uint(b.w) & kTriTranslucent)) {
+        if (!own) continue;   // the other triangle on this edge crosses it
+        if (transmit(params.slots[__float_as_uint(b.w) & ~kTriTranslucent], Crossing{v, d, front}, *T)) continue;
       }
+      h.t = t; h.b1 = b1; h.b2 = b2; h.q = q; h.fr = front;
+      if (M != kClosest) {
+        if (ask && (M == kOcclude || !(__float_as_uint(b.w) & kTriTranslucent))) bl->tri = k;
+        return h;
+      }
+      tcur = t;
     }
     if (sp == 0) return h;
     cur = stack[--sp];
@@ -172,6 +211,16 @@ static __forceinline__ __device__ HitObj rt_trace(float3 o, float3 d, float tmin
 static __forceinline__ __device__ HitObj rt_trace(float3 o, float3 d, float tmin, float tmax, unsigned flags, unsigned& T) {
   float t = __uint_as_float(T);
   const HitObj h = rt::trace<rt::kTransmit>(o, d, tmin, tmax, (flags & kRayCullBack) != 0, &t);
+  T = __float_as_uint(t);
+  return h;
+}
+// First-hit rays of one thread, with its Blocker.
+static __forceinline__ __device__ HitObj rt_trace(float3 o, float3 d, float tmin, float tmax, unsigned flags, Blocker& bl) {
+  return rt::trace<rt::kOcclude>(o, d, tmin, tmax, (flags & kRayCullBack) != 0, nullptr, &bl);
+}
+static __forceinline__ __device__ HitObj rt_trace(float3 o, float3 d, float tmin, float tmax, unsigned flags, unsigned& T, Blocker& bl) {
+  float t = __uint_as_float(T);
+  const HitObj h = rt::trace<rt::kTransmit>(o, d, tmin, tmax, (flags & kRayCullBack) != 0, &t, &bl);
   T = __float_as_uint(t);
   return h;
 }

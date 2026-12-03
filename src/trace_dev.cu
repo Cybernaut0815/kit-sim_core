@@ -54,6 +54,10 @@ template <class H> static __forceinline__ __device__ bool transmit(const Slot& s
 // the first found; with any-hit on, T = the transmittance product of the translucent crossings, see transmit). The hit:
 // hit(), tmax() (its t), verts(v), bary(), front() (the side the ray came from is the front), slot(), prim() (the triangle
 // in build order), dir(). RAYGEN(name) { body } defines a raygen entry with its launch index li.
+// Every call fixes first hit or closest in its flags (| kRayFirstHit, & ~kRayFirstHit: what params.rayFlags holds for
+// that pass anyway), so the CUDA backend compiles the one traversal a call needs, not both behind a branch.
+// A thread's first-hit rays from one point may pass its Blocker as the last argument: what blocked the ray before,
+// which the CUDA backend tests first (rt_cuda.cuh); OptiX has no use for it.
 #ifdef DAYLIGHT_RT_CUDA
 #include "rt_cuda.cuh"
 #else
@@ -79,6 +83,13 @@ static __forceinline__ __device__ HitObj rt_trace(float3 o, float3 d, float tmin
 static __forceinline__ __device__ HitObj rt_trace(float3 o, float3 d, float tmin, float tmax, unsigned flags, unsigned& T) {
   optixTraverse(params.gas, o, d, tmin, tmax, 0.f, OptixVisibilityMask(1), flags, 0, 1, 0, T);
   return {};
+}
+struct Blocker {};
+static __forceinline__ __device__ HitObj rt_trace(float3 o, float3 d, float tmin, float tmax, unsigned flags, Blocker&) {
+  return rt_trace(o, d, tmin, tmax, flags);
+}
+static __forceinline__ __device__ HitObj rt_trace(float3 o, float3 d, float tmin, float tmax, unsigned flags, unsigned& T, Blocker&) {
+  return rt_trace(o, d, tmin, tmax, flags, T);
 }
 #define RAYGEN(name)                                                                       \
   static __forceinline__ __device__ void rg_##name(uint3 li);                              \
@@ -167,13 +178,14 @@ RAYGEN(bits) {
   const float3 n = params.N[i];
   const float3 o = offset_ray(params.P[i], n);
   unsigned word = 0;
+  Blocker last;
   for (unsigned k = 0; k < 32; ++k) {
     const unsigned d = w * 32 + k;
     if (d >= params.nDir) break;
     const float3 dir = params.D[d];
     if (n.x * dir.x + n.y * dir.y + n.z * dir.z <= 0.f) continue;   // hemisphere cull
     // tmin 1e-5 m: ignore hits at the origin (sensor exactly in an occluder plane), as Radiance does; scenes are in metres
-    const HitObj ho = rt_trace(o, dir, 1e-5f, FLT_MAX, params.rayFlags);
+    const HitObj ho = rt_trace(o, dir, 1e-5f, FLT_MAX, params.rayFlags | kRayFirstHit, last);
     if (!ho.hit()) word |= 1u << k;
     else if (own_hit(ho, n) && past_own_plane(o, params.D[d], n, false) > 0.f) word |= 1u << k;   // D reloaded: see own_hit
   }
@@ -189,6 +201,7 @@ RAYGEN(bytes) {
   const unsigned i = li.x, w = li.y;
   const float3 n = params.N[i];
   const float3 o = offset_ray(params.P[i], n);
+  Blocker last;
   for (unsigned k = 0; k < 32; ++k) {
     const unsigned d = w * 32 + k;
     if (d >= params.nDir) break;
@@ -196,7 +209,7 @@ RAYGEN(bytes) {
     unsigned t = 0;
     if (n.x * dir.x + n.y * dir.y + n.z * dir.z > 0.f) {   // hemisphere cull
       t = __float_as_uint(1.f);
-      const HitObj ho = rt_trace(o, dir, 1e-5f, FLT_MAX, params.rayFlags, t);
+      const HitObj ho = rt_trace(o, dir, 1e-5f, FLT_MAX, params.rayFlags | kRayFirstHit, t, last);
       if (ho.hit()) {
         t = 0;
         if (own_hit(ho, n)) {
@@ -204,7 +217,7 @@ RAYGEN(bytes) {
           const float t0 = past_own_plane(o, dd, n, true);
           if (t0 > 0.f) {
             t = __float_as_uint(1.f);
-            if (rt_trace(o, dd, t0, FLT_MAX, params.rayFlags, t).hit()) t = 0;
+            if (rt_trace(o, dd, t0, FLT_MAX, params.rayFlags | kRayFirstHit, t).hit()) t = 0;
           }
         }
       }
@@ -264,7 +277,7 @@ RAYGEN(view) {
       float tmin = 1e-5f;
       unsigned own = 0, panes = 0;
       for (;;) {
-        const HitObj ho = rt_trace(o, dir, tmin, tmax, params.rayFlags);
+        const HitObj ho = rt_trace(o, dir, tmin, tmax, params.rayFlags & ~kRayFirstHit);
         if (!ho.hit()) { cl = dir.z >= 0.f ? 0 : 1; t = tg; break; }   // tg: inf unless the plane ends it
         t = ho.tmax();
         if (own_hit(ho, n)) { if (++own == 4) break; }   // the sensor's own plane: 4 segments, then an obstruction at the last
@@ -333,7 +346,7 @@ RAYGEN(bounce) {
     unsigned diffuse = 0, k = 0;   // diffuse reflections, random draws (events)
     bool reflected = false;
     for (unsigned seg = 0; seg < params.bounces + 16; ++seg) {
-      const HitObj ho = rt_trace(o, d, 1e-5f, FLT_MAX, params.rayFlags);
+      const HitObj ho = rt_trace(o, d, 1e-5f, FLT_MAX, params.rayFlags & ~kRayFirstHit);
       if (!ho.hit()) { if (reflected) row[sky_bin(d) * params.nc] += w * weight; break; }
       const Slot sl = ho.slot();
       Hit h;

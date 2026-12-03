@@ -2,15 +2,19 @@
 // USD reader: LightUSD composed stage (sublayers, references, payloads, ...) -> SimulationMesh[] in world metres, Z-up.
 #include "daylight_usd.h"
 #include <unordered_map>
+#ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable : 4127)   // LightUSD headers: constant conditionals in templates
+#endif
 #include <composition.hh>
 #include <core/model-scope.hh>
 #include <io-util.hh>
 #include <lightusd.hh>
 #include <tydra/scene-access.hh>
 #include <usdGeom.hh>
+#ifdef _MSC_VER
 #pragma warning(pop)
+#endif
 
 namespace daylight {
 namespace {

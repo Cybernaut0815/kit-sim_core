@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { Worker, parentPort, workerData } from 'node:worker_threads';
 import koffi from 'koffi';
 const ABI = 1; // DL_ABI_VERSION this binding was written against
+const LIB = process.platform === 'win32' ? 'daylight_c.dll' : 'libdaylight_c.so'; // CMake's name for daylight_c
 /**
  * Every dl_* function of daylight_c.h, declared on this thread's koffi. koffi 3: pointers (handles) are BigInt, NULL is
  * null; int64 arguments take numbers (or BigInt), int64 results come back as numbers (BigInt only beyond 2^53, never
@@ -58,7 +59,7 @@ let dl, dllPath = '';
  */
 export function init(dll) {
     const path = resolve(dll ?? (process.env.DAYLIGHT_DLL ||
-        fileURLToPath(new URL('../../../build/RelWithDebInfo/daylight_c.dll', import.meta.url))));
+        fileURLToPath(new URL(`../../../build/RelWithDebInfo/${LIB}`, import.meta.url))));
     if (dl) {
         if (dll !== undefined && path !== dllPath)
             throw new Error(`daylight: ${dllPath} is loaded already, not ${path}`);

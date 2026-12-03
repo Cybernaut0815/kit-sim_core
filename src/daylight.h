@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Commons-Clause-1.0
 // daylight: GPU annual daylight / solar simulation. Public API: generic face-vertex mesh in, value list out.
 #pragma once
+#include "glibc_daylight.h"   // first: off Windows, <time.h> has an `int daylight`
 #include <atomic>
 #include <cmath>
 #include <cstddef>

@@ -61,6 +61,22 @@ namespace Daylight
 
         [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern IntPtr LoadLibraryExW(string path, IntPtr file, uint flags);
+        [DllImport("libdl.so.2")] static extern IntPtr dlopen(string path, int flags);   // Linux (glibc)
+
+        static readonly bool Windows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+        /// <summary>CMake's file name of the library: what DllImport("daylight_c") looks for on this platform.</summary>
+        internal static readonly string LibFile = Windows ? "daylight_c.dll" : "libdaylight_c.so";
+
+        // By absolute path, so that DllImport finds it loaded. Windows: LOAD_WITH_ALTERED_SEARCH_PATH (8), its own
+        // dependencies (a VC++ runtime copied beside it) are found there. Linux: RTLD_NOW | RTLD_GLOBAL (0x102).
+        static bool Load(string path, out string why)
+        {
+            bool ok = Windows ? LoadLibraryExW(path, IntPtr.Zero, 8) != IntPtr.Zero : dlopen(path, 0x102) != IntPtr.Zero;
+            why = Windows ? " (Win32 error " + Marshal.GetLastWin32Error() + "): it needs a 64-bit process, the NVIDIA "
+                            + "driver and the VC++ 2015-2022 x64 runtime"
+                          : ": it needs a 64-bit process and the NVIDIA driver's libcuda.so.1";
+            return ok;
+        }
 
         static readonly object gate = new object();
         static volatile bool ready;
@@ -78,19 +94,14 @@ namespace Daylight
             {
                 if (ready) return;
                 string env = Environment.GetEnvironmentVariable("DAYLIGHT_DLL"), at = typeof(Native).Assembly.Location;
-                string beside = string.IsNullOrEmpty(at) ? null : Path.Combine(Path.GetDirectoryName(at), "daylight_c.dll");
+                string beside = string.IsNullOrEmpty(at) ? null : Path.Combine(Path.GetDirectoryName(at), LibFile);
                 string path = !string.IsNullOrEmpty(env) ? Path.GetFullPath(env) : File.Exists(beside) ? beside : null;
-                if (path != null && !"daylight_c.dll".Equals(Path.GetFileName(path), StringComparison.OrdinalIgnoreCase))
-                    throw new DllNotFoundException("daylight: DAYLIGHT_DLL must name a file called daylight_c.dll (DllImport "
+                if (path != null && !LibFile.Equals(Path.GetFileName(path), Windows ? StringComparison.OrdinalIgnoreCase
+                                                                                      : StringComparison.Ordinal))
+                    throw new DllNotFoundException("daylight: DAYLIGHT_DLL must name a file called " + LibFile + " (DllImport "
                                                    + "finds the library by that name), not " + path);
-                // LOAD_WITH_ALTERED_SEARCH_PATH (8): its own dependencies (a VC++ runtime copied beside it) are found there.
-                if (path != null && LoadLibraryExW(path, IntPtr.Zero, 8) == IntPtr.Zero)
-                {
-                    int error = Marshal.GetLastWin32Error();
-                    throw new DllNotFoundException("daylight: cannot load " + path + (!File.Exists(path) ? ": no such file"
-                        : " (Win32 error " + error + "): it needs a 64-bit process, the NVIDIA driver and the VC++ 2015-2022 "
-                          + "x64 runtime"));
-                }
+                if (path != null && !Load(path, out string why))
+                    throw new DllNotFoundException("daylight: cannot load " + path + (!File.Exists(path) ? ": no such file" : why));
                 int version;
                 try
                 {
@@ -98,11 +109,11 @@ namespace Daylight
                 }
                 catch (DllNotFoundException e)
                 {
-                    throw new DllNotFoundException("daylight: daylight_c.dll not found; set DAYLIGHT_DLL to its path or put "
+                    throw new DllNotFoundException("daylight: " + LibFile + " not found; set DAYLIGHT_DLL to its path or put "
                                                    + "it beside " + (string.IsNullOrEmpty(at) ? "Daylight.dll" : at), e);
                 }
                 if (version != AbiVersion)
-                    throw new DaylightException(Runtime, "daylight: daylight_c.dll has ABI " + version + ", this binding expects "
+                    throw new DaylightException(Runtime, "daylight: " + LibFile + " has ABI " + version + ", this binding expects "
                                                          + AbiVersion);
                 ready = true;
             }

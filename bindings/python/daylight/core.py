@@ -27,9 +27,10 @@ def _tool(tool):
 
 
 def find_exe(tool='daylight'):
-    """DAYLIGHT_EXE / VIEWS_EXE if set, else <repo>/build/RelWithDebInfo/<tool>.exe."""
+    """DAYLIGHT_EXE / VIEWS_EXE if set, else <repo>/build/RelWithDebInfo/<tool>.exe (<tool> off Windows)."""
     _tool(tool)
-    return os.environ.get(f'{tool.upper()}_EXE') or str(REPO / 'build' / 'RelWithDebInfo' / f'{tool}.exe')
+    exe = f'{tool}.exe' if os.name == 'nt' else tool
+    return os.environ.get(f'{tool.upper()}_EXE') or str(REPO / 'build' / 'RelWithDebInfo' / exe)
 
 
 def _paths(p):

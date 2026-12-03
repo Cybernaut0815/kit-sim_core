@@ -5,15 +5,15 @@
 #include "glass.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <charconv>
 #include <cstring>
 #include <exception>
-#include <execution>   // parallel host loops (kept out of headers: nvcc parses internal.h)
 #include <functional>
 #include <mutex>
-#include <numeric>
+#include <thread>
 #include <unordered_map>
 #include <mapbox/earcut.hpp>
 
@@ -91,16 +91,31 @@ size_t find_mesh(const Names& byName, const std::string& name, const std::string
   return SIZE_MAX;
 }
 
+// The file's size, from its position at the end (64-bit: files past 2 GB).
+long long file_size(std::FILE* f) {
+#ifdef _WIN32
+  return _ftelli64(f);
+#else
+  return ftello(f);
+#endif
+}
+
 }  // namespace
 
+// One thread per core takes the next k until none is left (std::execution::par runs serially on libstdc++ without TBB).
 void par_for(size_t n, const std::function<void(size_t)>& f) {
-  std::vector<size_t> ks(n);
-  std::iota(ks.begin(), ks.end(), size_t(0));
-  std::exception_ptr first;   // std::execution::par would std::terminate on an escaping exception: carry it out
+  std::atomic<size_t> next{0};
+  std::exception_ptr first;   // an exception escaping a thread would std::terminate: carry it out
   std::mutex mu;
-  std::for_each(std::execution::par, ks.begin(), ks.end(), [&](size_t k) {
-    try { f(k); } catch (...) { std::lock_guard<std::mutex> lock(mu); if (!first) first = std::current_exception(); }
-  });
+  const auto work = [&] {
+    for (size_t k; (k = next++) < n;)
+      try { f(k); } catch (...) { std::lock_guard<std::mutex> lock(mu); if (!first) first = std::current_exception(); }
+  };
+  const size_t nt = std::min<size_t>(n, std::max(1u, std::thread::hardware_concurrency()));
+  std::vector<std::thread> pool;
+  for (size_t t = 1; t < nt; ++t) pool.emplace_back(work);
+  work();
+  for (std::thread& t : pool) t.join();
   if (first) std::rethrow_exception(first);
 }
 
@@ -353,7 +368,7 @@ bool read_obj(const std::string& path, std::vector<SimulationMesh>& out, std::st
   std::FILE* f = std::fopen(path.c_str(), "rb");
   if (!f) { err = "cannot open " + path; return false; }
   std::fseek(f, 0, SEEK_END);
-  std::string buf((size_t)_ftelli64(f), '\0');   // buf[size()] == '\0' terminates the last line
+  std::string buf((size_t)file_size(f), '\0');   // buf[size()] == '\0' terminates the last line
   std::rewind(f);
   const bool ok = std::fread(buf.data(), 1, buf.size(), f) == buf.size();
   std::fclose(f);
@@ -481,7 +496,7 @@ bool read_dmesh(const std::string& path, std::vector<SimulationMesh>& out, std::
   std::FILE* f = std::fopen(path.c_str(), "rb");
   if (!f) { err = "cannot open " + path; return false; }
   std::fseek(f, 0, SEEK_END);
-  std::vector<char> buf(static_cast<size_t>(_ftelli64(f)));
+  std::vector<char> buf(static_cast<size_t>(file_size(f)));
   std::rewind(f);
   const bool ok = std::fread(buf.data(), 1, buf.size(), f) == buf.size();
   std::fclose(f);

@@ -487,7 +487,9 @@ void sun_radiance(double latDeg, double lonWestDeg, double meridianWestDeg, int 
 
 double round_fmt(double x, const char* fmt) {
   char buf[32];
+#ifdef _MSC_VER
 #pragma warning(suppress : 4774)   // non-literal format: callers pass "%.3g" / "%.2f"
+#endif
   std::snprintf(buf, sizeof buf, fmt, x);
   return std::strtod(buf, nullptr);
 }

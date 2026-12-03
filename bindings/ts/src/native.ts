@@ -11,6 +11,7 @@ import type { RunArgs } from './options.ts';
 export type { CommonOptions, DaylightOptions, OpticsSpec, RunArgs, TargetSpec, ViewsOptions } from './options.ts';
 
 const ABI = 1; // DL_ABI_VERSION this binding was written against
+const LIB = process.platform === 'win32' ? 'daylight_c.dll' : 'libdaylight_c.so'; // CMake's name for daylight_c
 
 /**
  * Every dl_* function of daylight_c.h, declared on this thread's koffi. koffi 3: pointers (handles) are BigInt, NULL is
@@ -58,7 +59,7 @@ let dl: ReturnType<typeof bind> | undefined, dllPath = '';
  */
 export function init(dll?: string): void {
   const path = resolve(dll ?? (process.env.DAYLIGHT_DLL ||
-    fileURLToPath(new URL('../../../build/RelWithDebInfo/daylight_c.dll', import.meta.url))));
+    fileURLToPath(new URL(`../../../build/RelWithDebInfo/${LIB}`, import.meta.url))));
   if (dl) {
     if (dll !== undefined && path !== dllPath) throw new Error(`daylight: ${dllPath} is loaded already, not ${path}`);
     return;

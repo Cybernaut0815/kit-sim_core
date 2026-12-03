@@ -68,7 +68,18 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
   set_source_files_properties(src/bvh.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
 endif()
 
-set(CXX_WARN /W4 /WX /permissive- /fp:precise /utf-8 /EHsc)
+if(MSVC)
+  set(CXX_WARN /W4 /WX /permissive- /fp:precise /utf-8 /EHsc)
+  set(C_WARN /W4 /WX /utf-8)
+  set(CUDA_HOST_WARN -Xcompiler=/W3)   # ponytail: /W3 on the nvcc host TUs, CUDA headers trip /W4 /WX
+else()
+  # unique_ptr<FILE, decltype(&fclose)>: fclose's nonnull; aggregates with their last members left to their defaults
+  set(CXX_WARN -Wall -Wextra -Wno-ignored-attributes -Wno-missing-field-initializers)
+  set(C_WARN -Wall -Wextra -Wno-format-truncation)   # snprintf into path buffers: truncation is checked where it matters
+  set(CUDA_HOST_WARN -Xcompiler=-Wall)
+endif()
+# cudart_static pulls the static CRT into MSVC links; we are /MD
+set(NO_STATIC_CRT $<$<CXX_COMPILER_ID:MSVC>:/NODEFAULTLIB:libcmt>)
 
 add_library(daylightcore STATIC ${CORE_SRC})
 set_target_properties(daylightcore PROPERTIES CUDA_ARCHITECTURES "${DAYLIGHT_CUDA_ARCHITECTURES}")
@@ -81,21 +92,25 @@ target_link_libraries(daylightcore PUBLIC CUDA::cudart_static Threads::Threads)
 target_compile_definitions(daylightcore PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS DAYLIGHT_OPTIX=$<BOOL:${WITH_OPTIX}>)
 target_compile_options(daylightcore PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:${CXX_WARN}>
-  $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/W3>)   # ponytail: /W3 on the one nvcc host TU, CUDA headers trip /W4 /WX
+  $<$<COMPILE_LANGUAGE:CUDA>:${CUDA_HOST_WARN}>)
+set_target_properties(daylightcore PROPERTIES POSITION_INDEPENDENT_CODE ON)   # linked into the shared daylight_c
+if(NOT WIN32)   # <time.h>'s variable `int daylight` against namespace daylight: src/glibc_daylight.h in every TU
+  target_compile_options(daylightcore PUBLIC "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/src/glibc_daylight.h")
+endif()
 
 add_executable(daylight_cli src/main.cpp)
 set_target_properties(daylight_cli PROPERTIES OUTPUT_NAME daylight)
 target_link_libraries(daylight_cli PRIVATE daylightcore)
 target_compile_definitions(daylight_cli PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
 target_compile_options(daylight_cli PRIVATE ${CXX_WARN})
-target_link_options(daylight_cli PRIVATE /NODEFAULTLIB:libcmt)   # cudart_static pulls the static CRT; we are /MD
+target_link_options(daylight_cli PRIVATE ${NO_STATIC_CRT})
 
 add_executable(views_cli src/main.cpp)   # the same main, the views flags and run
 set_target_properties(views_cli PROPERTIES OUTPUT_NAME views)
 target_link_libraries(views_cli PRIVATE daylightcore)
 target_compile_definitions(views_cli PRIVATE VIEWS_CLI _CRT_SECURE_NO_WARNINGS NOMINMAX)
 target_compile_options(views_cli PRIVATE ${CXX_WARN})
-target_link_options(views_cli PRIVATE /NODEFAULTLIB:libcmt)
+target_link_options(views_cli PRIVATE ${NO_STATIC_CRT})
 
 # The C ABI (src/daylight_c.h, docs/c-abi.md): daylight_c.dll beside the exes, what the C#, Python and Node bindings
 # load; named so it never collides with a managed Daylight.dll. The static core inside, as in the exes (gpu.cu's OptiX
@@ -105,14 +120,18 @@ target_link_libraries(daylight_c PRIVATE daylightcore)
 target_include_directories(daylight_c INTERFACE src)
 target_compile_definitions(daylight_c PRIVATE DAYLIGHT_C_BUILD _CRT_SECURE_NO_WARNINGS NOMINMAX)
 target_compile_options(daylight_c PRIVATE ${CXX_WARN})
-target_link_options(daylight_c PRIVATE /NODEFAULTLIB:libcmt)
+target_link_options(daylight_c PRIVATE ${NO_STATIC_CRT})
+if(NOT WIN32)   # export dl_* alone, not the static core, cudart and libstdc++ templates inside: no clash with a host's own
+  target_link_options(daylight_c PRIVATE "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/daylight_c.map")
+  set_target_properties(daylight_c PROPERTIES LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/daylight_c.map")
+endif()
 
 file(GLOB CHECK_SRC CONFIGURE_DEPENDS tests/check*.cpp)
 add_executable(check ${CHECK_SRC})
 target_link_libraries(check PRIVATE daylightcore)
 target_compile_definitions(check PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
 target_compile_options(check PRIVATE ${CXX_WARN})
-target_link_options(check PRIVATE /NODEFAULTLIB:libcmt)
+target_link_options(check PRIVATE ${NO_STATIC_CRT})
 
 enable_testing()
 # The GPU tests, per backend: as built (DAYLIGHT_BACKEND unset: OptiX when it starts, else the CUDA BVH) and, with OptiX
@@ -146,7 +165,7 @@ endfunction()
 add_executable(c_abi tests/c_abi.c)
 target_link_libraries(c_abi PRIVATE daylight_c)
 target_compile_definitions(c_abi PRIVATE _CRT_SECURE_NO_WARNINGS)
-target_compile_options(c_abi PRIVATE /W4 /WX /utf-8)
+target_compile_options(c_abi PRIVATE ${C_WARN})
 daylight_gpu_tests("" "${CMAKE_CURRENT_BINARY_DIR}")
 if(WITH_OPTIX)
   daylight_gpu_tests(_cuda "${CMAKE_CURRENT_BINARY_DIR}/cuda")
@@ -158,11 +177,11 @@ if(PROJECT_IS_TOP_LEVEL)
   add_executable(example_cpp examples/cpp/example.cpp)
   target_link_libraries(example_cpp PRIVATE daylightcore)
   target_compile_options(example_cpp PRIVATE ${CXX_WARN})
-  target_link_options(example_cpp PRIVATE /NODEFAULTLIB:libcmt)
+  target_link_options(example_cpp PRIVATE ${NO_STATIC_CRT})
   add_executable(example_c examples/c/example.c)
   target_link_libraries(example_c PRIVATE daylight_c)
   target_compile_definitions(example_c PRIVATE _CRT_SECURE_NO_WARNINGS)
-  target_compile_options(example_c PRIVATE /W4 /WX /utf-8)
+  target_compile_options(example_c PRIVATE ${C_WARN})
   add_test(NAME example_cpp COMMAND example_cpp "${CMAKE_CURRENT_SOURCE_DIR}/tests")
   add_test(NAME example_c COMMAND example_c "${CMAKE_CURRENT_SOURCE_DIR}/tests")
 endif()

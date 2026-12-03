@@ -55,6 +55,12 @@ static const Gold kGold[] = {
   {42.35, -71.07, -5, 100.0, 0, -34.9456080460268, 89.79282732386088, 0},
 };
 
+// The Boston TMY these checks read: DAYLIGHT_TEST_EPW, else DAYSIM's copy; its checks skip when it is missing.
+static std::string boston_epw() {
+  const char* e = std::getenv("DAYLIGHT_TEST_EPW");
+  return e && *e ? e : "C:/DAYSIM/wea/USA_MA_Boston-City.WSO_TMY.epw";
+}
+
 static void write_epw(const char* path, int rows, const char* leapFlag) {
   std::ofstream f(path);
   f << "LOCATION,Synth,ST,CC,src,000000,1.5,2.5,3.0,4.0\nDESIGN CONDITIONS,0\nTYPICAL/EXTREME PERIODS,0\nGROUND TEMPERATURES,0\n"
@@ -65,80 +71,9 @@ static void write_epw(const char* path, int rows, const char* leapFlag) {
   }
 }
 
-int check_solar(const char*) {
-  // ---- NOAA sun vs ladybug (1e-5 deg; identical is_during_day)
-  for (const Gold& g : kGold) {
-    int month, day; double hour;
-    hoy_to_date(g.hoy, g.leap != 0, month, day, hour);
-    Sun s = sun_noaa(g.lat, g.lon, g.tz, month, day, hour, g.leap != 0);
-    CHECK(std::fabs(s.alt - g.alt) < 1e-5);
-    CHECK(std::fabs(s.azi - g.azi) < 1e-5);
-    CHECK(s.up == (g.up != 0));
-    if (std::fabs(s.alt - g.alt) >= 1e-5 || std::fabs(s.azi - g.azi) >= 1e-5)
-      std::printf("  hoy %g leap %d: got %.9f %.9f want %.9f %.9f\n", g.hoy, g.leap, s.alt, s.azi, g.alt, g.azi);
-  }
-  {   // sun vector (ladybug sun_vector_reversed), north 0 and north 30 (counterclockwise, applied by rotate_z)
-    Sun s = sun_noaa(42.35, -71.07, -5, 6, 16, 16.5, false);   // hoy 4000.5
-    CHECK(std::fabs(s.vec.x - -0.8688326578327976) < 1e-6 && std::fabs(s.vec.y - 0.0940626653218609) < 1e-6 && std::fabs(s.vec.z - 0.4860884977817768) < 1e-6);
-    const float3 n = rotate_z(s.vec, 30);
-    CHECK(std::fabs(n.x - -0.799462485981686) < 1e-6 && std::fabs(n.y - -0.35295567119999366) < 1e-6 && std::fabs(n.z - s.vec.z) < 1e-7);
-  }
-
-  // ---- clear sky: pvlib 0.16.1 goldens (ineichen without Perez enhancement, dni_extra 1366.1; Spencer)
-  struct CsGold { double z, TL, alt, ghi, dni, dhi; };
-  static const CsGold kCs[] = {
-    {0, 3, 0, 1055.832800, 943.707724, 112.125077}, {30, 3, 0, 898.145558, 917.861089, 103.254538},
-    {60, 3, 0, 470.345298, 789.020222, 75.835187},  {80, 3, 0, 107.650399, 413.343189, 35.874107},
-    {85, 3, 0, 31.236607, 176.747515, 15.832046},   {89, 3, 0, 0.975523, 9.913176, 0.802514},
-    {30, 4, 1500, 949.498908, 906.503037, 164.444250}, {70, 4, 1500, 293.039303, 611.234749, 83.984706},
-  };
-  auto rel = [](double got, double want) { return std::fabs(got - want) / want < 1e-6; };
-  for (const CsGold& g : kCs) {
-    double ghi, dni, dhi;
-    ineichen(g.z, g.TL, g.alt, 1366.1, ghi, dni, dhi);
-    CHECK(rel(ghi, g.ghi) && rel(dni, g.dni) && rel(dhi, g.dhi));
-    if (!(rel(ghi, g.ghi) && rel(dni, g.dni) && rel(dhi, g.dhi))) std::printf("  z %g TL %g: got %.6f %.6f %.6f\n", g.z, g.TL, ghi, dni, dhi);
-  }
-  CHECK(rel(extraterrestrial_irradiance(1), 1413.981805) && rel(extraterrestrial_irradiance(172), 1321.623593) && rel(extraterrestrial_irradiance(355), 1412.708564));
+// The steps of a run on the Boston TMY (bos) and on the synthetic leap year (lp).
+static void check_steps(const Weather& bos, const Weather& lp) {
   std::string err;
-  {   // Boston TL 3: annual sums vs pvlib get_clearsky (SPA positions; NOAA differs ~0.01 deg)
-    Weather w;
-    CHECK(!clear_sky_weather(42.35, -71.07, -5, 0.5, 0, w, err));
-    CHECK(clear_sky_weather(42.35, -71.07, -5, 3, 0, w, err) && w.dni.size() == 8760 && w.dhi.size() == 8760 && !w.leap && w.tz == -5);
-    CHECK(w.dni[11] > 0 && w.dhi[11] > 0 && w.dni[0] == 0 && w.dhi[0] == 0 && w.dni[23] == 0 && w.dhi[23] == 0);
-    double sdni = 0, sdhi = 0;
-    for (size_t r = 0; r < w.dni.size(); ++r) { sdni += w.dni[r]; sdhi += w.dhi[r]; }
-    CHECK(std::fabs(sdni / 1000 - 2960.51) < 0.005 * 2960.51 && std::fabs(sdhi / 1000 - 294.55) < 0.01 * 294.55);
-    std::printf("  clear-sky Boston TL3: dni %.2f dhi %.2f kWh/m2 (pvlib 2960.51 / 294.55)\n", sdni / 1000, sdhi / 1000);
-  }
-
-  // ---- EPW: Boston TMY
-  Weather bos;
-  CHECK(read_epw("C:/DAYSIM/wea/USA_MA_Boston-City.WSO_TMY.epw", bos, err));
-  CHECK(bos.lat == 42.35 && bos.lon == -71.07 && bos.tz == -5 && !bos.leap);
-  CHECK(bos.dni.size() == 8760 && bos.dhi.size() == 8760 && bos.missing == 0);
-  CHECK(bos.dni.size() > 3991 && bos.dni[11] == 2 && bos.dhi[11] == 67 && bos.dni[3991] == 532 && bos.dhi[3991] == 191);   // Jan 1 h12; Jun 16 h8
-  // ---- EPW: synthetic leap file with 9999 values
-  std::string tmp = std::getenv("TEMP") ? std::getenv("TEMP") : ".";   // scratch EPWs; cwd-independent
-  std::string leapPath = tmp + "/daylight_check_leap.epw", badPath = tmp + "/daylight_check_bad.epw";
-  write_epw(leapPath.c_str(), 8784, "Yes");
-  Weather lp;
-  CHECK(read_epw(leapPath, lp, err));
-  CHECK(lp.leap && lp.dni.size() == 8784 && lp.lat == 1.5 && lp.lon == 2.5 && lp.tz == 3);
-  CHECK(lp.missing == 2 && lp.dni[100] == 100 && lp.dhi[100] == 0 && lp.dni[200] == 0 && lp.dhi[200] == 200 && lp.dni[8783] == 783);
-  write_epw(badPath.c_str(), 8000, "No");
-  CHECK(!read_epw(badPath, lp, err) && err.find("8000") != std::string::npos);
-  CHECK(!read_epw(tmp + "/daylight_check_does_not_exist.epw", lp, err));
-  write_epw(leapPath.c_str(), 8784, "No");   // leap inferred from the row count alone
-  CHECK(read_epw(leapPath, lp, err) && lp.leap);
-  {   // stream overload: the same file through an istream; the label replaces the path in errors
-    std::ifstream in(leapPath);
-    Weather ls;
-    CHECK(read_epw(in, "upload", ls, err) && ls.leap && ls.dni == lp.dni && ls.dhi == lp.dhi && ls.tz == 3);
-    std::istringstream bad("not an epw\n");
-    err.clear(); CHECK(!read_epw(bad, "upload.epw", ls, err) && err.find("upload.epw") != std::string::npos);
-  }
-
   // ---- steps: annual
   Options opt;
   std::vector<Step> st;
@@ -229,6 +164,92 @@ int check_solar(const char*) {
     jan.t0 = 0.5;   // Jan 1 00:30 in UTC-4 is Dec 31 23:30 in UTC-5: wraps into the same weather year
     CHECK(make_steps(jan, &bos, a, err, 1) && a.size() == 1 && a[0].month == 12 && a[0].day == 31 && a[0].hour == 23.5 && a[0].dni == bos.dni[8759]);
   }
+}
+
+int check_solar(const char*) {
+  // ---- NOAA sun vs ladybug (1e-5 deg; identical is_during_day)
+  for (const Gold& g : kGold) {
+    int month, day; double hour;
+    hoy_to_date(g.hoy, g.leap != 0, month, day, hour);
+    Sun s = sun_noaa(g.lat, g.lon, g.tz, month, day, hour, g.leap != 0);
+    CHECK(std::fabs(s.alt - g.alt) < 1e-5);
+    CHECK(std::fabs(s.azi - g.azi) < 1e-5);
+    CHECK(s.up == (g.up != 0));
+    if (std::fabs(s.alt - g.alt) >= 1e-5 || std::fabs(s.azi - g.azi) >= 1e-5)
+      std::printf("  hoy %g leap %d: got %.9f %.9f want %.9f %.9f\n", g.hoy, g.leap, s.alt, s.azi, g.alt, g.azi);
+  }
+  {   // sun vector (ladybug sun_vector_reversed), north 0 and north 30 (counterclockwise, applied by rotate_z)
+    Sun s = sun_noaa(42.35, -71.07, -5, 6, 16, 16.5, false);   // hoy 4000.5
+    CHECK(std::fabs(s.vec.x - -0.8688326578327976) < 1e-6 && std::fabs(s.vec.y - 0.0940626653218609) < 1e-6 && std::fabs(s.vec.z - 0.4860884977817768) < 1e-6);
+    const float3 n = rotate_z(s.vec, 30);
+    CHECK(std::fabs(n.x - -0.799462485981686) < 1e-6 && std::fabs(n.y - -0.35295567119999366) < 1e-6 && std::fabs(n.z - s.vec.z) < 1e-7);
+  }
+
+  // ---- clear sky: pvlib 0.16.1 goldens (ineichen without Perez enhancement, dni_extra 1366.1; Spencer)
+  struct CsGold { double z, TL, alt, ghi, dni, dhi; };
+  static const CsGold kCs[] = {
+    {0, 3, 0, 1055.832800, 943.707724, 112.125077}, {30, 3, 0, 898.145558, 917.861089, 103.254538},
+    {60, 3, 0, 470.345298, 789.020222, 75.835187},  {80, 3, 0, 107.650399, 413.343189, 35.874107},
+    {85, 3, 0, 31.236607, 176.747515, 15.832046},   {89, 3, 0, 0.975523, 9.913176, 0.802514},
+    {30, 4, 1500, 949.498908, 906.503037, 164.444250}, {70, 4, 1500, 293.039303, 611.234749, 83.984706},
+  };
+  auto rel = [](double got, double want) { return std::fabs(got - want) / want < 1e-6; };
+  for (const CsGold& g : kCs) {
+    double ghi, dni, dhi;
+    ineichen(g.z, g.TL, g.alt, 1366.1, ghi, dni, dhi);
+    CHECK(rel(ghi, g.ghi) && rel(dni, g.dni) && rel(dhi, g.dhi));
+    if (!(rel(ghi, g.ghi) && rel(dni, g.dni) && rel(dhi, g.dhi))) std::printf("  z %g TL %g: got %.6f %.6f %.6f\n", g.z, g.TL, ghi, dni, dhi);
+  }
+  CHECK(rel(extraterrestrial_irradiance(1), 1413.981805) && rel(extraterrestrial_irradiance(172), 1321.623593) && rel(extraterrestrial_irradiance(355), 1412.708564));
+  std::string err;
+  {   // Boston TL 3: annual sums vs pvlib get_clearsky (SPA positions; NOAA differs ~0.01 deg)
+    Weather w;
+    CHECK(!clear_sky_weather(42.35, -71.07, -5, 0.5, 0, w, err));
+    CHECK(clear_sky_weather(42.35, -71.07, -5, 3, 0, w, err) && w.dni.size() == 8760 && w.dhi.size() == 8760 && !w.leap && w.tz == -5);
+    CHECK(w.dni[11] > 0 && w.dhi[11] > 0 && w.dni[0] == 0 && w.dhi[0] == 0 && w.dni[23] == 0 && w.dhi[23] == 0);
+    double sdni = 0, sdhi = 0;
+    for (size_t r = 0; r < w.dni.size(); ++r) { sdni += w.dni[r]; sdhi += w.dhi[r]; }
+    CHECK(std::fabs(sdni / 1000 - 2960.51) < 0.005 * 2960.51 && std::fabs(sdhi / 1000 - 294.55) < 0.01 * 294.55);
+    std::printf("  clear-sky Boston TL3: dni %.2f dhi %.2f kWh/m2 (pvlib 2960.51 / 294.55)\n", sdni / 1000, sdhi / 1000);
+  }
+
+  // ---- EPW: Boston TMY
+  const std::string bosPath = boston_epw();
+  Weather bos;
+  bool haveBos = false;
+  if (FILE* f = std::fopen(bosPath.c_str(), "rb")) {
+    std::fclose(f);
+    haveBos = true;
+    CHECK(read_epw(bosPath, bos, err));
+    CHECK(bos.lat == 42.35 && bos.lon == -71.07 && bos.tz == -5 && !bos.leap);
+    CHECK(bos.dni.size() == 8760 && bos.dhi.size() == 8760 && bos.missing == 0);
+    CHECK(bos.dni.size() > 3991 && bos.dni[11] == 2 && bos.dhi[11] == 67 && bos.dni[3991] == 532 && bos.dhi[3991] == 191);   // Jan 1 h12; Jun 16 h8
+  } else {
+    std::printf("info: no Boston TMY at %s (DAYLIGHT_TEST_EPW): its checks skipped\n", bosPath.c_str());
+  }
+  // ---- EPW: synthetic leap file with 9999 values
+  const char* tmpEnv = std::getenv("TEMP") ? std::getenv("TEMP") : std::getenv("TMPDIR");
+  std::string tmp = tmpEnv ? tmpEnv : ".";   // scratch EPWs; cwd-independent
+  std::string leapPath = tmp + "/daylight_check_leap.epw", badPath = tmp + "/daylight_check_bad.epw";
+  write_epw(leapPath.c_str(), 8784, "Yes");
+  Weather lp;
+  CHECK(read_epw(leapPath, lp, err));
+  CHECK(lp.leap && lp.dni.size() == 8784 && lp.lat == 1.5 && lp.lon == 2.5 && lp.tz == 3);
+  CHECK(lp.missing == 2 && lp.dni[100] == 100 && lp.dhi[100] == 0 && lp.dni[200] == 0 && lp.dhi[200] == 200 && lp.dni[8783] == 783);
+  write_epw(badPath.c_str(), 8000, "No");
+  CHECK(!read_epw(badPath, lp, err) && err.find("8000") != std::string::npos);
+  CHECK(!read_epw(tmp + "/daylight_check_does_not_exist.epw", lp, err));
+  write_epw(leapPath.c_str(), 8784, "No");   // leap inferred from the row count alone
+  CHECK(read_epw(leapPath, lp, err) && lp.leap);
+  {   // stream overload: the same file through an istream; the label replaces the path in errors
+    std::ifstream in(leapPath);
+    Weather ls;
+    CHECK(read_epw(in, "upload", ls, err) && ls.leap && ls.dni == lp.dni && ls.dhi == lp.dhi && ls.tz == 3);
+    std::istringstream bad("not an epw\n");
+    err.clear(); CHECK(!read_epw(bad, "upload.epw", ls, err) && err.find("upload.epw") != std::string::npos);
+  }
+
+  if (haveBos) check_steps(bos, lp);
   {   // PVGIS rows written an hour ahead of their hour are moved back; other files are left alone
     const double pi = std::acos(-1.0);
     const auto ghi = [&](double t) { return std::max(0.0, 800 * std::cos(pi * (t - 12) / 12)); };   // solar noon 12:00 at lon 15, tz 1
@@ -277,7 +298,10 @@ int check_solar(const char*) {
     cli::Args d;
     CHECK(run({"--lat", "42", "--lon", "-71", "--time", "06-01T08:00", "--hours", "08:00-18:00"}, d, err) == 1 && err == "--hours needs --from/--to");
     cli::Args e, g;   // the default zone: an EPW's own, else round(lon / 15)
-    CHECK(run({"--lat", "42", "--lon", "-71", "--epw", "C:/DAYSIM/wea/USA_MA_Boston-City.WSO_TMY.epw"}, e, err) == 0 && std::isnan(e.opt.tz));
+    if (FILE* f = std::fopen(boston_epw().c_str(), "rb")) {
+      std::fclose(f);
+      CHECK(run({"--lat", "42", "--lon", "-71", "--epw", boston_epw().c_str()}, e, err) == 0 && std::isnan(e.opt.tz));
+    }
     CHECK(run({"--lat", "42", "--lon", "-71", "--time", "06-01T08:00"}, g, err) == 0 && g.opt.tz == -5);
   }
 

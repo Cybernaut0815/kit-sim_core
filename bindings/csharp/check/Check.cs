@@ -39,16 +39,17 @@ static class Check
         while (repo != null && !File.Exists(Path.Combine(repo, "tests", "box.obj"))) repo = Path.GetDirectoryName(repo);
         if (repo == null) throw new Exception("no tests/box.obj above " + AppContext.BaseDirectory);
         string tests = Path.Combine(repo, "tests"), build = Path.Combine(repo, "build");
+        string lib = Path.DirectorySeparatorChar == '/' ? "libdaylight_c.so" : "daylight_c.dll";   // CMake's name
         string dll = Environment.GetEnvironmentVariable("DAYLIGHT_DLL");
-        if (string.IsNullOrEmpty(dll)) dll = Path.Combine(build, "RelWithDebInfo", "daylight_c.dll");
+        if (string.IsNullOrEmpty(dll)) dll = Path.Combine(build, "RelWithDebInfo", lib);
 
         // A. loading, version and usage: a missing library throws a clear exception, a later call loads the right one
-        Environment.SetEnvironmentVariable("DAYLIGHT_DLL", Path.Combine(build, "nosuch", "daylight_c.dll"));
+        Environment.SetEnvironmentVariable("DAYLIGHT_DLL", Path.Combine(build, "nosuch", lib));
         DllNotFoundException missing = Thrown<DllNotFoundException>(() => Core.Usage(Tool.Daylight));
         Expect(missing != null && missing.Message.Contains("no such file"), "a missing DAYLIGHT_DLL: " + missing?.Message);
         Environment.SetEnvironmentVariable("DAYLIGHT_DLL", Path.Combine(build, "nosuch", "daylight_c_v2.dll"));
         missing = Thrown<DllNotFoundException>(() => Core.Usage(Tool.Daylight));   // DllImport would not find it renamed
-        Expect(missing != null && missing.Message.Contains("called daylight_c.dll"),
+        Expect(missing != null && missing.Message.Contains("called " + lib),
                "a renamed DAYLIGHT_DLL: " + missing?.Message);
         Environment.SetEnvironmentVariable("DAYLIGHT_DLL", dll);
         Expect(Core.Usage(Tool.Daylight).Contains("usage: daylight"), "daylight usage");   // checks dl_version() == 1 first

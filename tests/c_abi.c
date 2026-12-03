@@ -188,7 +188,7 @@ int main(int argc, char** argv) {
   CHECK(v1 && v2 && n2 == n1 && memcmp(v1, v2, n1 * sizeof(double)) == 0);
 
   /* a host's decimal-comma C locale changes nothing (dl_run reads and writes numbers in "C"), and stays the host's */
-  if (setlocale(LC_ALL, "de-DE")) {
+  if (setlocale(LC_ALL, "de-DE") || setlocale(LC_ALL, "de_DE.UTF-8")) {   /* Windows, POSIX names */
     dl_result* rl = NULL;
     CHECK(run1(DL_DAYLIGHT, sun, 10, box, NULL, &rl) == DL_OK);
     if (rl) same_as_cli(rl, build, "smoke.npy", __LINE__);

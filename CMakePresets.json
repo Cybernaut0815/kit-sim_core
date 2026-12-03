@@ -18,15 +18,34 @@
       "displayName": "vs2022 + USD input (LightUSD fetched)",
       "inherits": "vs2022",
       "cacheVariables": { "DAYLIGHT_USD": "ON" }
+    },
+    {
+      "name": "vs2022-cuda",
+      "displayName": "vs2022, CUDA ray tracing backend only (no OptiX SDK needed)",
+      "inherits": "vs2022",
+      "binaryDir": "${sourceDir}/build-cuda",
+      "cacheVariables": { "DAYLIGHT_OPTIX": "OFF" }
+    },
+    {
+      "name": "linux",
+      "displayName": "Linux: Ninja Multi-Config, gcc + CUDA 12.x (OptiX when OptiX_INSTALL_DIR has its headers)",
+      "generator": "Ninja Multi-Config",
+      "binaryDir": "${sourceDir}/build",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
+      "cacheVariables": { "DAYLIGHT_USD": "OFF", "CMAKE_CUDA_COMPILER": "nvcc" }
     }
   ],
   "buildPresets": [
     { "name": "release", "configurePreset": "vs2022", "configuration": "RelWithDebInfo" },
     { "name": "debug", "configurePreset": "vs2022", "configuration": "Debug" },
-    { "name": "release-usd", "configurePreset": "vs2022-usd", "configuration": "RelWithDebInfo" }
+    { "name": "release-usd", "configurePreset": "vs2022-usd", "configuration": "RelWithDebInfo" },
+    { "name": "release-cuda", "configurePreset": "vs2022-cuda", "configuration": "RelWithDebInfo" },
+    { "name": "linux-release", "configurePreset": "linux", "configuration": "RelWithDebInfo" }
   ],
   "testPresets": [
     { "name": "release", "configurePreset": "vs2022", "configuration": "RelWithDebInfo", "output": { "outputOnFailure": true } },
-    { "name": "release-usd", "configurePreset": "vs2022-usd", "configuration": "RelWithDebInfo", "output": { "outputOnFailure": true } }
+    { "name": "release-usd", "configurePreset": "vs2022-usd", "configuration": "RelWithDebInfo", "output": { "outputOnFailure": true } },
+    { "name": "release-cuda", "configurePreset": "vs2022-cuda", "configuration": "RelWithDebInfo", "output": { "outputOnFailure": true } },
+    { "name": "linux-release", "configurePreset": "linux", "configuration": "RelWithDebInfo", "output": { "outputOnFailure": true } }
   ]
 }

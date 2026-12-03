@@ -11,7 +11,7 @@ from pathlib import Path
 from .core import REPO
 
 ABI_VERSION, USAGE, RUNTIME, STATS = 1, 1, 2, 10              # DL_ABI_VERSION, DL_USAGE, DL_RUNTIME, DL_STATS
-NAME = 'daylight_c.dll'
+NAME = 'daylight_c.dll' if os.name == 'nt' else 'libdaylight_c.so'   # CMake's name for the daylight_c library
 NARROW = 'mbcs' if os.name == 'nt' else 'utf-8'               # the C runtime's narrow encoding (ANSI): the core's paths
 H = c_void_p                                                  # dl_mesh*, dl_control*, dl_result*: Python int or None
 

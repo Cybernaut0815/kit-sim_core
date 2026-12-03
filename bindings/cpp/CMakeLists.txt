@@ -22,5 +22,5 @@ foreach(t daylight_usd check_usd)
   target_compile_definitions(${t} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
 endforeach()
 target_link_libraries(check_usd PRIVATE daylight_usd)
-target_link_options(check_usd PRIVATE /NODEFAULTLIB:libcmt)   # cudart_static pulls the static CRT; we are /MD
+target_link_options(check_usd PRIVATE ${NO_STATIC_CRT})
 add_test(NAME check_usd COMMAND check_usd "${CMAKE_CURRENT_SOURCE_DIR}")

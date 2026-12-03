@@ -12,7 +12,7 @@ import { run as runExe } from '../src/index.js';
 import { DaylightError, SimulationMesh, init, run, usage, version, type NativeResult } from '../src/native.js';
 
 const repo = (p: string) => fileURLToPath(new URL(`../../../${p}`, import.meta.url));
-const dll = process.env.DAYLIGHT_DLL || repo('build/RelWithDebInfo/daylight_c.dll');
+const dll = process.env.DAYLIGHT_DLL || repo(`build/RelWithDebInfo/${process.platform === 'win32' ? 'daylight_c.dll' : 'libdaylight_c.so'}`);
 const build = dirname(dirname(dll)), tests = repo('tests/');
 const viewsExe = process.env.VIEWS_EXE && existsSync(process.env.VIEWS_EXE) ? process.env.VIEWS_EXE : '';
 const sun = ['--lat', '41.98', '--lon', '-87.92', '--tz', '-6', '--quantity', 'sunhours', '--time', '06-21T12:00'];

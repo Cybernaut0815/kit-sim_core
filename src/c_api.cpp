@@ -11,6 +11,9 @@
 #include <atomic>
 #include <cctype>
 #include <clocale>
+#ifndef _WIN32
+#include <locale.h>   // newlocale / uselocale
+#endif
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -71,7 +74,10 @@ struct CLocale {
     std::setlocale(LC_ALL, saved.c_str());
     _configthreadlocale(mode);
   }
-#endif   // ponytail: Windows only, as the build; uselocale(newlocale(...)) on POSIX
+#else
+  locale_t c = newlocale(LC_ALL_MASK, "C", locale_t(0)), saved = c ? uselocale(c) : locale_t(0);
+  ~CLocale() { if (c) { uselocale(saved); freelocale(c); } }
+#endif
 };
 
 // What main.cpp reads from files or writes, handles and the result do instead (the server refuses the same).

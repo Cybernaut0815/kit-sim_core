@@ -18,9 +18,11 @@ flags it needs, else it is reported as skipped. The slot-block .dmesh (header wo
 indices) needs no flag: older readers ignore the word and the trailing bytes. VIEWS_CASES run views on the fixtures with
 its default jitter (seeded: the same bytes every run) unless a case turns it off.
 parity: the cases on the CUDA ray tracing backend (DAYLIGHT_BACKEND=cuda) against the goldens (OptiX), where rays the float
-error decides may differ: per file at most 1e-4 of the bits / classes (bits.npy, rays.npy) and 0.2 % of the numbers
-off by more than 1e-4 relative (+1e-6); text files token by token, numbers so. compare.py and views.py hold both backends
-to Radiance; this shows how far they are from each other."""
+error decides may differ: per file at most 1e-4 of the bits / classes (bits.npy, rays.npy); float arrays by at most
+2e-3 of their sum (sum |diff| / sum |golden|: one ray of the box fixture that grazes an edge moves its sensor's numbers
+by about 1 %, and with --on vertices 23 of its 121 sensors lie in the planes of the box's sides: 1.2e-3); text files
+token by token, at most 0.2 % of the numbers off by more than 1e-4 relative (+1e-6).
+compare.py and views.py hold both backends to Radiance; this shows how far they are from each other."""
 import argparse
 import json
 import os
@@ -185,8 +187,12 @@ def near(a, b):
     if x.shape != y.shape or x.dtype != y.dtype:
         return f'{x.dtype} {x.shape} -> {y.dtype} {y.shape}'
     if x.dtype.kind == 'f':
-        off = int((~(np.abs(x - y) <= 1e-4 * np.abs(x) + 1e-6) & ~((x == y) | (np.isnan(x) & np.isnan(y)))).sum())
-        return f'{off} of {x.size} values off' if off > 0.002 * x.size else ''
+        same = (x == y) | (np.isnan(x) & np.isnan(y))
+        y = np.where(same, x, y)   # no nan - nan below
+        if not np.isfinite(np.where(same, 0, y)).all():
+            return 'NaN or inf where the golden has a number (or the reverse)'
+        l1 = float(np.abs(np.where(same, 0, y) - np.where(same, 0, x)).sum() / max(float(np.abs(x[np.isfinite(x)]).sum()), 1e-30))
+        return f'sum |diff| / sum |golden| = {l1:.1e}' if l1 > 2e-3 else ''
     if x.dtype == np.uint32:   # bits
         off = int(np.unpackbits((x ^ y).view(np.uint8)).sum())
         return f'{off} of {32 * x.size} bits differ' if off > 1e-4 * 32 * x.size else ''

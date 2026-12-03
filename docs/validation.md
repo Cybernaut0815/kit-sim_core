@@ -43,19 +43,23 @@ labels; `golden.py` keeps 6 views cases byte for byte.
 
 The gates above ran on OptiX; the CUDA backend passes the same ones. It shares the ray programs with OptiX
 (`src/trace_dev.cu`) and differs only in the intersector (`src/rt_cuda.cuh`: a watertight triangle test, so no ray
-leaks between two triangles of a surface), so its results are OptiX's except for rays that graze an edge or a vertex
-within float error, where either answer is right.
+leaks between two triangles of a surface; a first-hit ray tests the triangle that blocked its thread's ray before,
+first), so its results are OptiX's except for rays that graze an edge or a vertex within float error, where either
+answer is right.
 
 | check | result on the CUDA backend |
 |---|---|
 | ctest | every GPU test a second time with `DAYLIGHT_BACKEND=cuda` (`check_cuda`, `cli_smoke*_cuda`, `views_smoke*_cuda`, `c_abi_cuda`) |
 | `tests/check_gpu.cpp` (ctest `check`) | both backends in one process on one scene (800 random boxes on a 2 km ground, 2604 sensors, one porous slot): visibility bits, transmittance bytes, view classes and distances may differ on 1e-5 of the rays; measured 0 of 1.7 M view rays |
 | `validate/compare.py all`, `validate/views.py all` | the Radiance gates above, 0 hard failures |
-| `validate/golden.py parity` | the 47 daylight and 7 views cases against the OptiX goldens: bit and class arrays differ in <= 1e-4 of their entries, float arrays by <= 2e-3 of their sum (sum of differences over sum of values), text files in <= 0.2 % of their numbers |
+| `validate/leak.py` | 100,000 sensors inside a closed shell, an icosphere of 327,680 triangles and a box of 65,488 quads, 5.6e8 rays each: no sensor lit, on either backend |
+| `validate/golden.py parity` | the 40 daylight and 7 views cases against the OptiX goldens: bit and class arrays differ in <= 1e-4 of their entries, float arrays by <= 2e-3 of their sum (sum of differences over sum of values), text files in <= 0.2 % of their numbers |
 
-The largest difference: `tests/box.obj` with sensors on its vertices, 1.2e-3 of the sum (23 of 121 sensors lie on
+The largest difference: `tests/box.obj` with sensors on its vertices, 9.1e-4 of the sum (23 of 121 sensors lie on
 edges, where the two intersectors decide a tie differently); the box fixture's bit array differs in 1 ray of 473,600.
-The OptiX goldens stay byte for byte (`golden.py check`).
+The OptiX goldens stay byte for byte (`golden.py check`). On bhs.usd (17.2 M triangles, `validate/big.py`) the two
+backends differ in 179 of 17.2 M sensors for a June day, in 0.85 % of them with the sensors on the vertices, and in
+0.28 % with one bounce (256 paths per sensor: a path that meets an edge differently goes on differently).
 
 | check | reference | result |
 |---|---|---|

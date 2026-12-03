@@ -24,6 +24,8 @@ uv run python -I big.py run --exe EXE --mesh bhs --tag T --root R          # lar
 uv run python -I golden.py record        # once, on main: byte goldens of ~30 CLI cases -> _out/golden/<case>/ (~20 s)
 uv run python -I golden.py record --views   # only the views goldens -> _out/golden/views/<case>/ (daylight's stay)
 uv run python -I golden.py check         # rerun them into a temp dir, list every differing file, exit 1 on any
+uv run python -I golden.py parity        # rerun them on the CUDA backend (DAYLIGHT_BACKEND=cuda), compare with tolerances
+uv run python -I leak.py                 # sensors inside closed shells stay dark, on both ray tracing backends (~20 s) -> _out/leak/
 uv run python -I views.py all --exe ../build/RelWithDebInfo/views.exe       # views ray by ray vs rtrace + LB View Percent (< 1 min)
 uv run python -I views.py rays --exe ... [--case NAME ...]                  # only the rtrace gates
 uv run python -I views.py ladybug --exe ...                                 # only the Ladybug table (info)

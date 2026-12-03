@@ -18,7 +18,8 @@ memory and ~6 % GRays/s). 1 M sensors / 12 M triangles with one of the boxes' 16
 bench_boxes/1=0.2,0.5,porous`): GAS 616 MB instead of 506, trace 2.9 s instead of 2.2 (1.65 GRays/s; transmittance
 bytes, 18 chunks of 256 MiB), wall 5.2 s instead of 3.9. Rays go on through every translucent crossing: with every box
 porous (100 k sensors, 0.3 M triangles) the trace runs at 0.5 GRays/s instead of 3.5. Byte-mode launches start at
-2^13 threads and aim at 30 ms, leaving room below the TDR when the crossings vary from sensor to sensor.
+2^13 threads (2^11 on the CUDA backend) and aim at 30 ms, leaving room below the TDR when the crossings vary from
+sensor to sensor.
 
 Reflected light (`--bounces N`, `--bounce-samples 1024`): a second pass per chunk, one thread per sensor tracing its
 paths from closest hit to closest hit. 1 M sensors, annual clear sky (Boston, `--clear-sky --lat 42.35 --lon -71.07`),
@@ -127,6 +128,72 @@ once. Feature branch on the RTX 2060 at 84 C, one run each: trace 4.3-4.7 s; red
 reduce, run as a second loop of that kernel 6.8 s; it reads memory as the shares' loop does, so it is bound by the
 loads, not by the directions it recomputes (jitter off changed nothing). View mode (no isovist) is unchanged: reduce
 0.61 s, run 3.71 s.
+
+## The CUDA backend
+
+`DAYLIGHT_BACKEND=cuda` runs the same ray programs on the CUDA cores instead of the RT cores: a two-wide BVH built on
+the host ([tinybvh](../third_party/tinybvh), binned SAH; 64-byte nodes holding both child boxes), walked in
+`src/rt_cuda.cuh`. Both backends from one exe on the RTX 2060 (feature/cuda-backend), interleaved A-B-B-A, the best
+of two runs each, every run started at 84 C or cooler (the GPU idled at 80-87 C with other applications on it, so
+OptiX itself ran 25-30 % under the tables above: read the ratios, not the absolute numbers):
+
+| case | rays or paths | OptiX | CUDA | CUDA rate | CUDA time / OptiX time |
+|---|---|---|---|---|---|
+| `--bench 100000 300000` (EPW) | 0.47 G | 0.20 s | 0.55 s | 0.86 GRays/s | 2.8 |
+| `--bench 1000000 3000000` (EPW) | 4.7 G | 2.24 s | 5.48 s | 0.86 GRays/s | 2.4 |
+| `--bench` (1 M sensors, 12 M triangles, EPW) | 4.7 G | 3.21 s | 8.92 s | 0.53 GRays/s | 2.8 |
+| byte mode, one porous slot, `--bench 100000 120000` | 0.47 G | 0.23 s | 0.47 s | 1.0 GRays/s | 2.0 |
+| the same, `--bench` (12 M triangles) | 4.7 G | 4.61 s | 9.73 s | 0.49 GRays/s | 2.1 |
+| a city: 32 x 32 box buildings, 156,672 facade quads of 2 m as sensors, 313,344 triangles | 0.74 G | 0.18 s | 0.51 s | 1.4 GRays/s | 2.9 |
+| 100,000 sensors inside a closed shell, sky density 2: an icosphere of 327,680 triangles / a box of 65,488 quads (`validate/leak.py`) | 0.56 G | 0.32 / 0.23 s | 1.40 / 1.15 s | 0.40 / 0.49 GRays/s | 4.4 / 5.0 |
+| `--bench 200000 120000 --bounces 1` (clear sky), the reflected-light pass | 0.20 G paths | 0.54 s | 3.35 s | 61 M paths/s | 6.2 |
+| `--bench 1000000 120000 --bounces 1`, the reflected-light pass | 1.0 G paths | 2.92 s | 14.9 s | 69 M paths/s | 5.1 |
+| `views --bench 100000 1000000` | | 0.20 s | 0.83 s | | 4.2 |
+| `views --bench` (1 M facade sensors, 10 M triangles) | 3.66 G | 2.61 s | 11.6 s | 0.32 GRays/s | 4.4 |
+
+Visibility takes 2 to 3 times OptiX's time, closest hits (views, reflected light) 4 to 6 times: they have no first-hit
+exit and no blocker to remember. The scene costs more memory and a host-side build: at 12 M triangles 981 MB (48 bytes
+a triangle, 64 a node) against OptiX's 596 MB, built in 4.4 s against 0.44 s (both with the GPU throttled); bhs.usd
+(17.2 M triangles, `validate/big.py`) 1266 MB against 357 MB, 3.9-4.9 s against 0.27 s, and its June day (`S1`, 5.35 G
+rays) traced in 15.4 s where OptiX took 3.4-4.5 s on other days.
+
+What the traversal owes its speed to, each measured on the cases above against the build before it:
+
+- **The nearer child first, also for first hits.** A sensor among overlapping geometry finds its occluder close by:
+  the box soup 40 % faster, byte mode 35 %, the city unchanged.
+- **Inner nodes until every ray of the warp is at a leaf, then the triangles** (the while-while loop of Aila & Laine
+  2009): 8-17 % on visibility and views, nothing on reflected light.
+- **The ray mode fixed per call** (first hit or closest, known where the ray is cast): each kernel compiles the one
+  loop it needs.
+- **The blocker.** A thread's 32 rays are neighbouring directions from one point, which a near or large occluder
+  blocks in runs: a first-hit ray tests the opaque triangle that blocked the thread's ray before, and only walks the
+  tree when that one lets it pass. The box soup: 0.3 M triangles 1.03 -> 0.54 s, 3 M 15.8 -> 5.5 s, 12 M 28.2 -> 8.9 s,
+  byte mode at 12 M 34.8 -> 9.7 s; bhs.usd `S1` 19.3-20.5 -> 15.4 s. Where occluders are small or far the test mostly
+  fails, a triangle for nothing: the city +3.5 %, the closed shells +2-3 % (inside the runs' spread). Any opaque hit
+  blocks, so the result is the walk's, except for rays that graze the remembered triangle's edge outside the boxes
+  the walk would enter (bhs.usd `S1`: 179 of 17.2 M sensors differ from the OptiX run, 187 without the blocker).
+
+Measured and not kept: an 8-wide BVH, compressed (Ylitie, Karras & Laine 2017: a third faster on the small box soup
+before the steps above, but 39 % slower on the city, 50 % on views, and against the final loop 1.9x slower at 3 M
+triangles, 3.2x at 12 M) or with float boxes (the city 26 % slower, reflected light 2x); a 64-register cap, a higher
+SAH triangle cost, an fma box test (each within 3 %); a thread's 32 rays in one loop, a lane starting its next ray
+while the warp's others are still on theirs (the soup 4.5 % faster, the city 4.5 % slower; with the blocker no gain
+on the soup); the blocker as a whole leaf (the city 6 % slower) or given up after two failures in a row (the soup
+kept 18 % of its 48 %). Not tried: sensors in Morton order (a warp is 32 neighbours in the mesh's own order), the
+stack in shared memory.
+
+**Launches.** Both backends share the sub-launch policy that keeps a launch well under the 2 s Windows TDR; `-v`
+prints the longest one (`info: longest launch N ms`). Two limits came with the CUDA backend, whose rays cost more: a
+byte-mode launch starts at 2^11 threads there (2^13 on OptiX), and the reflected-light pass, on both backends, first
+launches one sample of 2^14 sensors and then sizes its launches in sensors (down to 2^13, up to the whole chunk, the
+usual case) before it adds samples. The worst cases, with the GPU throttled (91 C, 300-960 MHz, times 2-4x those of a
+cool card), longest launch on OptiX / CUDA: every `--bench` box porous at tau 1 (10,000 sensors, 0.3 M triangles)
+59 / 206 ms (2.8 s on CUDA before the limit, OptiX 0.63 s at 300 MHz); `--bench 100000 12000000 --bounces 1
+--bounce-samples 64` 450 / 452 ms (1.85 s before); the same with 1 M sensors 825 / 1153 ms; `views --bench`
+367 / 485 ms. bhs.usd ran all four `big.py` cases on CUDA (June day 15 s, annual 582 s, vertices 45 s, one bounce at
+256 samples 1367 s where OptiX took 36-113 s: interiors, every path a closest hit in 17 M triangles, the GPU at 94 C).
+
+In-process the scene stays resident as on OptiX; a CLI run pays the host build each time.
 
 ## In-process vs CLI
 

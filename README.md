@@ -166,7 +166,8 @@ with [tinybvh](third_party/tinybvh) and traversed in `src/rt_cuda.cuh`. A proces
 The CUDA backend needs nothing but CUDA: it is what runs in containers on WSL2, on drivers without the OptiX
 library and in builds without the SDK (`-DDAYLIGHT_OPTIX=OFF`; `AUTO`, the default, builds OptiX in when `optix.h` is
 found; `ON` insists). Both give the same results up to rays that graze an edge within float error
-([validation.md](docs/validation.md)); OptiX is the faster one on RTX cards ([performance.md](docs/performance.md)).
+([validation.md](docs/validation.md)); OptiX is the faster one on RTX cards (on an RTX 2060 the CUDA backend takes 2
+to 3 times as long for visibility, 4 to 6 times for views and reflected light: [performance.md](docs/performance.md#the-cuda-backend)).
 On Linux the tools are `daylight` and `views`, the library `libdaylight_c.so`.
 
 ## Deployment

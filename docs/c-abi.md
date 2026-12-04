@@ -66,7 +66,7 @@ its address. One scene stays resident (the core's `residentScenes` 1); the GPU c
 process exits.
 
 **Cancel and progress.** `dl_control_create()` makes a control for one run: another thread calls
-`dl_control_cancel(c)` (the run stops at its next check, the scene or a trace chunk, and fails with `cancelled`; a
+`dl_control_cancel(c)` (the run stops at its next check, the scene or a trace launch, and fails with `cancelled`; a
 cancel after the last check lets it finish) or reads `dl_control_progress(c)` (0..1 after each trace chunk, 1 once the
 run succeeded). Free it after `dl_run` returned.
 

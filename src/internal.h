@@ -155,8 +155,9 @@ bool gpu_set_scene(Gpu& g, const Sensors& s, const std::vector<float3>& dirs, st
 // Trace sensors [i0, i0+nc) against all directions; bits stay on device, word-major bits[w*nc + i]. Ray flags with
 // any-hit on (gpu_ray_flags(.., true)): transmittance bytes[d*nc + i] instead (x255, 255 = 1), which reduce / series
 // then weight by. Adaptive TDR-safe sub-launches inside (first 4096 sensors timed, then scaled to ~150 ms per launch;
-// byte mode: 2^13 threads first and at least, then 30 ms, at most doubling).
-bool gpu_trace(Gpu& g, size_t i0, size_t nc, unsigned rayFlags, std::string& err);
+// byte mode: 2^13 threads (the CUDA backend: 2^11) first and at least, then 30 ms, at most doubling); a set cancel
+// ends it with "cancelled" before its next launch.
+bool gpu_trace(Gpu& g, size_t i0, size_t nc, unsigned rayFlags, std::string& err, const std::atomic<bool>* cancel = nullptr);
 // out[i] = sum_d T(i,d) * (useCos ? max(0, N_i . D_d) : 1) * W[d], double accumulation; W has nDir host floats.
 // T = the bit, or byte / 255.
 bool gpu_reduce(Gpu& g, size_t nc, const float* W, bool useCos, double* out, std::string& err);

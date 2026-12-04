@@ -238,6 +238,11 @@ int check_gpu(const char* testsDir) {
     CHECK(bit(1, d) == (dotf(s.n[1], D[d]) > 0 && !hits_box(s.p[1], D[d], lo, hi) ? 1u : 0u));
   }
 
+  {   // a set cancel ends the trace before a launch
+    const std::atomic<bool> cancelNow{true};
+    std::string cancelErr;
+    CHECK(!gpu_trace(*g, 0, nc, flags, cancelErr, &cancelNow) && cancelErr == "cancelled");
+  }
   // reduce: counts (W = 1, no cos), then cosine-weighted against a CPU loop over the same bits
   std::vector<float> W(nDir, 1.f);
   std::vector<double> out(nc);

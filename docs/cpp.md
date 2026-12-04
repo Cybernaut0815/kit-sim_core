@@ -255,7 +255,7 @@ are unknown, ambiguous or a context mesh; `targets` that are unknown, ambiguous,
 missing place (no weather and no `lat`, `lon`, `tz`), on the GPU (CUDA, OptiX, VRAM) and when cancelled.
 
 - `cancel` (`RunOptions`): an `std::atomic<bool>*` another thread sets; the run stops at its next check (daylight:
-  before the sky model, before the GPU, per trace chunk, per reflected-light launch; views: before the GPU, per chunk,
+  before the sky model, before the GPU, per trace launch, per reflected-light launch; views: before the GPU, per chunk,
   between launches) and fails with `cancelled`.
 - `progress`: an `std::atomic<double>*` the run sets after each trace chunk, the share of sensors traced (0..1).
 - A run blocks its thread; run it on a worker thread (`std::async`) to keep a UI free to read `progress` and set

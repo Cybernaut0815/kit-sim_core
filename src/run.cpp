@@ -814,7 +814,7 @@ static bool run_daylight(const std::vector<SimulationMeshView>& meshes, const We
     for (size_t i0 = 0; i0 < nSens; i0 += ncMax) {
       if (cancelled()) return false;
       const size_t nc = std::min(ncMax, nSens - i0);
-      if (!gpu_trace(*g, i0, nc, flags, err)) return false;
+      if (!gpu_trace(*g, i0, nc, flags, err, opt.cancel)) return false;
       // the reflected light first: it writes only its own rows (dDc), so the reduces see the trace's visibility as before
       if (reflect && !gpu_bounce(*g, i0, nc, gpu_bounce_flags(opt.cullBackfaces), bounce, err)) return false;
       tmp.assign(nc, 0.0);

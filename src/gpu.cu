@@ -598,7 +598,7 @@ bool gpu_set_scene(Gpu& g, const Sensors& s, const std::vector<float3>& dirs, st
 }
 
 // ------------------------------------------------------------------ trace / reduce / series
-bool gpu_trace(Gpu& g, size_t i0, size_t nc, unsigned rayFlags, std::string& err) {
+bool gpu_trace(Gpu& g, size_t i0, size_t nc, unsigned rayFlags, std::string& err, const std::atomic<bool>* cancel) {
   if (i0 + nc > g.nSensors) { err = "gpu_trace: sensor range exceeds the scene"; return false; }
   g.bytes = !(rayFlags & kRayNoAnyhit);   // any-hit runs: fractional transmittance needs bytes
   if (!grow(&g.dVis, &g.visCap, g.bytes ? g.nDir * nc : g.nWords * nc * sizeof(unsigned), err)) return false;
@@ -621,6 +621,7 @@ bool gpu_trace(Gpu& g, size_t i0, size_t nc, unsigned rayFlags, std::string& err
   const size_t nMin = any ? std::max<size_t>(1, (size_t(1) << (g.optix ? 13 : 11)) / g.nWords) : 1024;
   size_t done = 0, n = std::min(any ? nMin : 4096, nc);
   while (done < nc) {
+    if (cancel && cancel->load()) { err = "cancelled"; return false; }   // a chunk can take minutes on a slow GPU
     // params.nc is the row stride of the whole chunk; the sub-launch writes its slice bits[w*nc + done + i] / bytes[d*nc + done + i].
     unsigned* bits = g.bytes ? nullptr : static_cast<unsigned*>(g.dVis) + done;
     unsigned char* bytes = g.bytes ? static_cast<unsigned char*>(g.dVis) + done : nullptr;

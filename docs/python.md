@@ -306,7 +306,7 @@ Cancel and progress in-process, through a `Control` (the daylight run [above](#d
 - `native.Control()`: one per run, passed as `control`; closed by `with` or `close()`, never while a run uses it.
 - `ctl.progress`: 0..1, the share of the sensors traced, after each trace chunk; 1 once the run succeeded. A small
   model is one chunk: 0, then 1.
-- `ctl.cancel()`, from any thread: the run stops at its next check (the scene, a trace chunk) and raises
+- `ctl.cancel()`, from any thread: the run stops at its next check (the scene, a trace launch) and raises
   `DaylightError` 2 `cancelled`; a control cancelled before the run fails it as it starts; a cancel after the last
   check lets it finish.
 - ctypes releases the GIL for the whole DLL call, so other threads (a UI, the progress loop) run while the GPU works.

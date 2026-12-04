@@ -33,7 +33,7 @@
 
 namespace daylight {
 
-size_t bvh_bytes(size_t nTris) { return nTris ? sizeof(BvhHead) + nTris * size_t(kBvhNodeBytes + kBvhTriBytes) : 0; }
+size_t bvh_bytes(size_t nTris) { return nTris ? kBvhHeadBytes + nTris * size_t(kBvhNodeBytes + kBvhTriBytes) : 0; }
 
 // tinybvh ends the process on a fatal error unless its handler throws: out of memory becomes std::bad_alloc (run() and
 // views::run() report "out of memory: host memory ran out ..."), anything else an exception with its text.
@@ -111,11 +111,12 @@ bool bvh_build(const Tris& t, const std::vector<Slot>& slots, bool slotted, std:
 
   BVH_STATS(lap();)
   const size_t nNodes = nodes.size() / 4;
-  blob.resize(1 + nodes.size() + 3 * N);
-  BvhHead h{uint32_t(nNodes), uint32_t(N), 16u, uint32_t(16 + nNodes * kBvhNodeBytes)};
+  const size_t head = kBvhHeadBytes / sizeof(float4);
+  blob.resize(head + nodes.size() + 3 * N);
+  BvhHead h{uint32_t(nNodes), uint32_t(N), kBvhHeadBytes, uint32_t(kBvhHeadBytes + nNodes * kBvhNodeBytes)};
   std::memcpy(&blob[0], &h, sizeof h);
-  std::copy(nodes.begin(), nodes.end(), blob.begin() + 1);
-  float4* tri = blob.data() + 1 + nodes.size();
+  std::copy(nodes.begin(), nodes.end(), blob.begin() + head);
+  float4* tri = blob.data() + head + nodes.size();
   for (size_t k = 0; k < N; ++k) {   // leaf order = tinybvh's primIdx order
     const uint32_t prim = bvh.primIdx[k];
     const uint3 ix = t.i[prim];

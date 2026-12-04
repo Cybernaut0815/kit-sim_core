@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Commons-Clause-1.0
 // The CUDA backend's scene: ONE device allocation (Params::gas = its address, GasSlot::dGas), built on the host by
-// bvh.cpp, traversed by rt_cuda.cuh. BvhHead, then nNodes BVH2 nodes, then nTris triangles in leaf order.
+// bvh.cpp, traversed by rt_cuda.cuh. BvhHead (padded to kBvhHeadBytes), then nNodes BVH2 nodes, then nTris triangles in
+// leaf order. The nodes start on a 64-byte boundary: a node's four loads then touch two 32-byte cache sectors of one
+// line (three, in two lines for every other node, when they started at byte 16).
 #pragma once
 #include <stdint.h>
 
-struct BvhHead { uint32_t nNodes, nTris, nodeOff, triOff; };   // offsets in bytes from the head (16-byte aligned)
+struct BvhHead { uint32_t nNodes, nTris, nodeOff, triOff; };   // offsets in bytes from the head
+constexpr uint32_t kBvhHeadBytes = 64;
 
 // A node: 4 x float4 = (lmin, lref) (lmax, rref) (rmin, lcount) (rmax, rcount), the bounds of both children inline
 // (Aila & Laine 2009). A child with count 0 is the node ref; else a leaf: the triangles [ref, ref + count). Node 0 is the

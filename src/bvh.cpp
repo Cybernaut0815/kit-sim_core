@@ -2,7 +2,8 @@
 // The CUDA backend's scene (bvh.h) on the host: tinybvh's SAH builder (Bonsai over its AVX2 binned builder, threaded)
 // over the triangles, then the tree laid out depth-first as BVH2 nodes with both child boxes inline, the triangles in
 // leaf order. No spatial splits (tinybvh's default): every triangle sits in one leaf, so a ray meets it once.
-// ponytail: the build runs on the CPU (~1-3 s and ~100 B of host RAM per triangle at 17M); a GPU builder (H-PLOC) if
+// ponytail: the build runs on the CPU (12 M triangles: tinybvh 1.2-1.8 s, the layout 0.6-0.9 s, the triangles 0.4 s on
+// all cores; ~100 B of host RAM per triangle); the nodes written straight into the blob, or a GPU builder (H-PLOC), if
 // build times dominate
 #if defined(_MSC_VER)
 #pragma warning(disable : 4702)   // unreachable code: reported in tinybvh's templates at instantiation, past the pop
@@ -21,12 +22,12 @@
 #endif
 #include "bvh.h"
 #include "internal.h"
+#include <algorithm>
 #include <cstring>
 #include <new>
 #include <stdexcept>
 #include <vector_functions.h>   // make_float4
 #ifdef DAYLIGHT_RT_STATS   // the counter build (rt_cuda.cuh): the tree in numbers, to stderr
-#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #endif
@@ -118,16 +119,19 @@ bool bvh_build(const Tris& t, const std::vector<Slot>& slots, bool slotted, std:
   std::memcpy(&blob[0], &h, sizeof h);
   std::copy(nodes.begin(), nodes.end(), blob.begin() + head);
   float4* tri = blob.data() + head + nodes.size();
-  for (size_t k = 0; k < N; ++k) {   // leaf order = tinybvh's primIdx order
-    const uint32_t prim = bvh.primIdx[k];
-    const uint3 ix = t.i[prim];
-    uint32_t word = 0;
-    if (slotted) { word = t.slot[prim]; if (slots[word].tau > 0.f) word |= kTriTranslucent; }
-    const float3 a = t.v[ix.x], b = t.v[ix.y], c = t.v[ix.z];
-    tri[3 * k] = make_float4(a.x, a.y, a.z, bits(prim));
-    tri[3 * k + 1] = make_float4(b.x, b.y, b.z, bits(word));
-    tri[3 * k + 2] = make_float4(c.x, c.y, c.z, 0.f);
-  }
+  const size_t B = size_t(1) << 16;   // triangles per task: the fill reads vertices all over the scene, a core each
+  par_for((N + B - 1) / B, [&](size_t task) {
+    for (size_t k = task * B, end = std::min(N, k + B); k < end; ++k) {   // leaf order = tinybvh's primIdx order
+      const uint32_t prim = bvh.primIdx[k];
+      const uint3 ix = t.i[prim];
+      uint32_t word = 0;
+      if (slotted) { word = t.slot[prim]; if (slots[word].tau > 0.f) word |= kTriTranslucent; }
+      const float3 a = t.v[ix.x], b = t.v[ix.y], c = t.v[ix.z];
+      tri[3 * k] = make_float4(a.x, a.y, a.z, bits(prim));
+      tri[3 * k + 1] = make_float4(b.x, b.y, b.z, bits(word));
+      tri[3 * k + 2] = make_float4(c.x, c.y, c.z, 0.f);
+    }
+  });
 #ifdef DAYLIGHT_RT_STATS
   {   // leaves by size (1, 2, 3, 4, more), and outside = child boxes not inside their parent's box, bit for bit
     lap();

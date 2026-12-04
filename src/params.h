@@ -43,7 +43,7 @@ struct Params {
   unsigned pad;
   unsigned* bits;         // __raygen__bits: word-major bits[w*nc + i], bit k of word w = direction w*32+k visible
   unsigned char* bytes;   // __raygen__bytes (any-hit on): transmittance bytes[d*nc + i], 255 = 1
-  // __raygen__bounce (reflected light): rows dc[b*nc + i] of the chunk, samples [s0, s1) of M per sensor
+  // __raygen__bounce (reflected light): rows dc[b*nc + i] of the chunk, steps [s0, s1) of the M samples per sensor
   float* dc;              // bin b = 0 ground (below the horizon), 1..nBins-1 the Reinhart patches of mf (gendaymtx order)
   unsigned i0;            // global index of the chunk's first sensor (seeds its samples)
   unsigned s0, s1, M;

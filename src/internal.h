@@ -178,8 +178,8 @@ bool gpu_series(Gpu& g, size_t nc, const SeriesIn& in, float* E, std::string& er
 // Reflected light of sensors [i0, i0+nc): M paths per sensor with up to N diffuse reflections (trace_dev.cu
 // __raygen__bounce), binned by where they escape into rows dc(b, i) that stay on device (bin b = 0 ground, 1..P the
 // Reinhart patches of mf in gendaymtx order, true north = the model's turned by -north; weight pi / M per path, so
-// sum_b dc(b, i) L_b is the reflected irradiance under bin radiances L). Sub-launches over sample ranges of the whole
-// chunk, TDR-safe like gpu_trace's byte mode (first 2^13 / nc samples per sensor, 1 to 64: about max(nc, 2^13) paths;
+// sum_b dc(b, i) L_b is the reflected irradiance under bin radiances L). Sub-launches over ranges of the whole chunk's
+// steps (a sample each), TDR-safe like gpu_trace's byte mode (first 2^13 / nc per sensor, 1 to 64: about max(nc, 2^13) paths;
 // then ~100 ms, at most doubling); cancel is checked between them.
 struct Bounce { unsigned N = 1, M = 1024; int mf = 1; double north = 0; const std::atomic<bool>* cancel = nullptr; };
 bool gpu_bounce(Gpu& g, size_t i0, size_t nc, unsigned rayFlags, const Bounce& b, std::string& err);

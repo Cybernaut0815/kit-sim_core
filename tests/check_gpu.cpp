@@ -607,7 +607,7 @@ int check_gpu(const char* testsDir) {
         std::printf("gpu: bounce, the L's foot on a 2 km quad as on tiles: %.5f\n", sum);
       }
     }
-    // a chunk gives the rows its sensors have in the whole run: seeds from the global sensor index, sums in sample order,
+    // a chunk gives the rows its sensors have in the whole run: seeds from the global sensor index, sums in step order,
     // whatever the launches (300 sensors start at 27 samples per launch, the chunk of the last 3 at 64)
     {
       Sensors sm;

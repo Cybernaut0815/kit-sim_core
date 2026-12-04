@@ -317,6 +317,27 @@ constexpr unsigned kRtWords = 2;
 #define RT_WORDS(w, y) \
   for (unsigned w = (y) * kRtWords, w##End = min(w + kRtWords, (params.nDir + 31) / 32); w < w##End; ++w)
 
+// Raygen bounce's sample at step j, for a sensor whose Hammersley points are turned by (r0, r1): the sample that the
+// turn's whole cells bring into the cell of point j (the M points sit one per cell of a 2^h x 2^l grid, h + l =
+// log2 M; the rest of the turn moves it one cell on at most). A warp's sensors, turned each by its own amounts, then
+// send their paths off nearly the same way at every step, and on one surface (one normal, one frame) their first
+// segments walk the tree together (the bench's reflected light 8-10 % faster). Every sensor still traces each of its
+// M samples once, in another order: its rows add up in that order (last float bits). M not a power of two: as given.
+// The 32 sensors at the device places 32 g .. 32 g + 31 (a warp: gpu_bounce's launches start at multiples of 32 into
+// the chunk, and so do run.cpp's chunks of 32 sensors or more) take the cells a number of steps on that hangs on g
+// alone, so the warps of a launch look every way at once: with one cell for all of them a launch's time followed the
+// step's direction, and the launch that gpu_bounce sized by step 0 (along the normals, the cheapest) ran 4.4 x as
+// long as it was sized for (425 ms, `--bench 100000 12000000 --bounces 1 --bounce-samples 64`). A sensor's place is
+// the same whatever the chunks and launches are (run.cpp), and so is its row.
+static __forceinline__ __device__ unsigned rt_sample(unsigned j, unsigned M, float r0, float r1, unsigned place) {
+  if (M & (M - 1)) return j;
+  const unsigned m = 31 - __clz(int(M)), h = m / 2, l = m - h;   // bits of u's cell (the sample's high bits), of v's
+  j = (j + ((place >> 5) * 0x9E3779B1u >> (32 - m))) & (M - 1);   // the golden ratio apart from the warp before
+  const unsigned cu = (j >> l) - unsigned(r0 * float(1u << h)), cv = (__brev(j) >> (32 - l)) - unsigned(r1 * float(1u << l));
+  return (cu & ((1u << h) - 1)) << l | __brev(cv << (32 - l));
+}
+#define RT_SAMPLE(j, r0, r1, place) rt_sample(j, params.M, r0, r1, place)
+
 #ifdef DAYLIGHT_RT_STATS
 static __forceinline__ __device__ void rt_stats_begin() {
   for (int k = 0; k < 3 * kStN; ++k) rt_tl[k][threadIdx.x] = 0;

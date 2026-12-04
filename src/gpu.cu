@@ -636,7 +636,7 @@ bool gpu_bounce(Gpu& g, size_t i0, size_t nc, unsigned rayFlags, const Bounce& b
   if (!grow(&g.dDc, &g.dcCap, g.nBins * nc * sizeof(float), err)) return false;
   if (nc == 0) return true;
   CU(cudaMemset(g.dDc, 0, g.nBins * nc * sizeof(float)));
-  // Every round runs the whole chunk over the samples [done, done + n), in launches of m sensors: a path costs a few
+  // Every round runs the whole chunk over the steps [done, done + n) of the samples, in launches of m sensors: a path costs a few
   // closest hits, varying with the scene and N, so n starts at 2^13 / nc samples, 1 to 64 (a thread's run in turn, at
   // most 64 per sensor), and m at 2^14 sensors; a launch aims at 100 ms. While n is 1, m grows to the whole chunk
   // (the usual case after the first round: one launch per round from then on) or shrinks, to 2^13 at least; then n
@@ -668,7 +668,8 @@ bool gpu_bounce(Gpu& g, size_t i0, size_t nc, unsigned rayFlags, const Bounce& b
     done += n;
     double more = 100 / std::max(ms, 1e-3);   // how much more work a launch may hold
     if (n == 1 && (m < nc || more < 0.5)) {   // first in sensors, up to the whole chunk; the rest in samples
-      const size_t m1 = size_t(std::clamp(double(m) * more, double(mMin), double(nc)));
+      size_t m1 = size_t(std::clamp(double(m) * more, double(mMin), double(nc)));
+      if (m1 < nc) m1 = std::max(mMin, m1 & ~size_t(31));   // launches start whole warps into the chunk (rt_sample's warps; run.cpp starts chunks of 32 or more at such)
       more *= double(m) / double(m1);
       m = m1;
     }

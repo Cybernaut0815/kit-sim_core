@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Commons-Clause-1.0
 // The device programs of both ray tracing backends, one source. Compiled to OptiX-IR and embedded (the OptiX backend), and
 // as plain CUDA kernels by trace_cuda.cu with DAYLIGHT_RT_CUDA (the CUDA backend: rt_cuda.cuh's BVH). The backends differ
-// in rt_trace and the hit it returns, and in the order a thread takes its work in (RT_WORDS: an identity on OptiX,
-// the CUDA backend's in rt_cuda.cuh; every ray stays the same ray); every rule below is shared.
+// in rt_trace and the hit it returns, and in the order a thread takes its work in (RT_WORDS, RT_SAMPLE: identities
+// on OptiX, the CUDA backend's in rt_cuda.cuh; every ray stays the same ray); every rule below is shared.
 // raygen bits: one launch index per (sensor i, 32-direction word w; the CUDA backend: kRtWords words), bit k of
 // bits[w*nc + i] = direction w*32+k is in the sensor's hemisphere and unoccluded; raygen bytes (a slot transmits): one
 // launch index per (sensor, word), bytes[d*nc + i] = the transmittance along direction d instead (x255, 0 = culled or
@@ -98,6 +98,7 @@ static __forceinline__ __device__ HitObj rt_trace(float3 o, float3 d, float tmin
   extern "C" __global__ void __raygen__##name() { rg_##name(optixGetLaunchIndex()); }      \
   static __forceinline__ __device__ void rg_##name(uint3 li)
 #define RT_WORDS(w, y) if (const unsigned w = (y); true)   // raygen bits: launch index y is the direction word
+#define RT_SAMPLE(j, r0, r1, place) (j)                    // raygen bounce: the sample of step j
 
 // The candidate of the any-hit program, as transmit reads it.
 struct AnyHit {
@@ -327,7 +328,8 @@ static __forceinline__ __device__ unsigned sky_bin(float3 d) {
   return b + unsigned(az * (float(n) / 6.28318531f) + .5f) % n;
 }
 
-// Reflected light, one launch index per sensor i of the chunk, its samples [s0, s1) of M. Sample s leaves the sensor
+// Reflected light, one launch index per sensor i of the chunk, the steps [s0, s1) of its M samples (step j traces
+// sample j; the CUDA backend: RT_SAMPLE's, every sample once over the M steps). Sample s leaves the sensor
 // cosine-weighted (Hammersley point s, Cranley-Patterson rotated by a hash of the global sensor index) and goes from
 // closest hit to closest hit: the sensor's own plane and a thin solid's exit face pass it unchanged; elsewhere it is
 // transmitted with probability T / (T + R) (translucent slots: porous tau, Radiance glass T(cos)), weight x (T + R), else
@@ -335,7 +337,7 @@ static __forceinline__ __device__ unsigned sky_bin(float3 d) {
 // Russian roulette from the second on: survival = the weight). A path that reflected and escapes adds weight x pi / M
 // to its bin; transmit-only paths are the direct pass's.
 // Random numbers: pcg3d(global sensor, sample, event), so rows do not depend on how sensors or samples are launched.
-// Thread i alone adds to row i, in sample order: no atomics, deterministic.
+// Thread i alone adds to row i, in step order: no atomics, deterministic.
 // ponytail: rows sum in float; a bin fed by all of M = 65536 paths rounds by ~5e-4 (a few hundred paths per bin, the
 // usual case, by ~1e-6); double rows (2x the chunk memory) if single-bin sensors need better
 RAYGEN(bounce) {
@@ -344,7 +346,8 @@ RAYGEN(bounce) {
   const uint3 rot = pcg3d(gi, ~0u, ~0u);
   const float r0 = u01(rot.x), r1 = u01(rot.y), weight = 3.14159265f / float(params.M);
   float* row = params.dc + i;
-  for (unsigned s = params.s0; s < params.s1; ++s) {
+  for (unsigned j = params.s0; j < params.s1; ++j) {
+    const unsigned s = RT_SAMPLE(j, r0, r1, params.i0 + i);   // the sample of step j: j, or the CUDA backend's order (rt_cuda.cuh)
     const float u = float(s) / float(params.M) + r0, v = u01(__brev(s)) + r1;
     float3 o = o0, d = cosine_dir(n, u - floorf(u), v - floorf(v));
     float w = 1.f;

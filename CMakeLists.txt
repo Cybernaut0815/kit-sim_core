@@ -90,8 +90,9 @@ endif()
 find_package(Threads REQUIRED)   # tinybvh's threaded builds
 target_link_libraries(daylightcore PUBLIC CUDA::cudart_static Threads::Threads)
 target_compile_definitions(daylightcore PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS DAYLIGHT_OPTIX=$<BOOL:${WITH_OPTIX}>)
-# The counter build of the CUDA backend (src/rt_cuda.cuh): -v prints what the rays cost in nodes and triangles, and the
-# tree in numbers (src/bvh.cpp). Slow; for tuning the tracer, in a build directory of its own (preset release-stats).
+# The counter build of the CUDA backend (src/rt_cuda.cuh): -v prints what the rays cost in nodes and triangles, and
+# every build of a tree prints it in numbers (src/bvh.cpp). Slow; for tuning the tracer, in a build directory of its
+# own (presets vs2022-stats and release-stats).
 option(DAYLIGHT_RT_STATS "count the CUDA tracer's work (slow; tuning only)" OFF)
 if(DAYLIGHT_RT_STATS)
   target_compile_definitions(daylightcore PRIVATE DAYLIGHT_RT_STATS=1)

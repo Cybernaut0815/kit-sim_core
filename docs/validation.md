@@ -42,10 +42,11 @@ labels; `golden.py` keeps 6 views cases byte for byte.
 ## The CUDA backend (`DAYLIGHT_BACKEND=cuda`)
 
 The gates above ran on OptiX; the CUDA backend passes the same ones. It shares the ray programs with OptiX
-(`src/trace_dev.cu`) and differs only in the intersector (`src/rt_cuda.cuh`: a watertight triangle test, so no ray
-leaks between two triangles of a surface; a first-hit ray tests the triangle that blocked its thread's ray before,
-first), so its results are OptiX's except for rays that graze an edge or a vertex within float error, where either
-answer is right.
+(`src/trace_dev.cu`) and differs in the intersector (`src/rt_cuda.cuh`: a watertight triangle test, so no ray leaks
+between two triangles of a surface; a first-hit ray tests the triangle that blocked its thread's ray before, first)
+and in the order it takes the same rays in (the suns by time of day, two direction words to a thread, the reflected
+light's samples in an order a warp shares), so its results are OptiX's except for rays that graze an edge or a vertex
+within float error, where either answer is right, and for the last bits of sums added in another order.
 
 | check | result on the CUDA backend |
 |---|---|
@@ -58,8 +59,9 @@ answer is right.
 The largest difference: `tests/box.obj` with sensors on its vertices, 9.1e-4 of the sum (23 of 121 sensors lie on
 edges, where the two intersectors decide a tie differently); the box fixture's bit array differs in 1 ray of 473,600.
 The OptiX goldens stay byte for byte (`golden.py check`). On bhs.usd (17.2 M triangles, `validate/big.py`) the two
-backends differ in 179 of 17.2 M sensors for a June day, in 0.85 % of them with the sensors on the vertices, and in
-0.28 % with one bounce (256 paths per sensor: a path that meets an edge differently goes on differently).
+backends differ in 179 of 17.2 M sensors for a June day, in 0.88 % of them with the sensors on the vertices, and in
+0.28 % with one bounce (256 paths per sensor: a path that meets an edge differently goes on differently; OptiX's own
+two runs of that case differ in 566 sensors, the CUDA backend's in none).
 
 | check | reference | result |
 |---|---|---|

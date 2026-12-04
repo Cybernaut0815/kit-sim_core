@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Commons-Clause-1.0
 // The CUDA backend's scene (bvh.h) on the host: tinybvh's SAH builder (Bonsai over its AVX2 binned builder, threaded)
 // over the triangles, then the tree laid out depth-first as BVH2 nodes with both child boxes inline, the triangles in
-// leaf order. No spatial splits (tinybvh's default): every triangle sits in one leaf, so a ray meets it once.
+// leaf order. No spatial splits (tinybvh's default): every triangle sits in one leaf, so a ray meets it once (with
+// splits the rays visited a quarter more nodes in a box soup, a city and 12 M triangles: rt_cuda.cuh).
 // ponytail: the build runs on the CPU (12 M triangles: tinybvh 1.2-1.8 s, the layout 0.6-0.9 s, the triangles 0.4 s on
 // all cores; ~100 B of host RAM per triangle); the nodes written straight into the blob, or a GPU builder (H-PLOC), if
 // build times dominate

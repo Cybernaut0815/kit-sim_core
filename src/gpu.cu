@@ -612,7 +612,10 @@ bool gpu_trace(Gpu& g, size_t i0, size_t nc, unsigned rayFlags, std::string& err
   // GPU idle ends sooner (the --bench boxes all at tau 1 on a 2060 throttled to 300 MHz: 2.8 s per 2^13 threads, where
   // OptiX took 0.63 s).
   // ponytail: sensors > ~60x costlier than the previous launch's can pass the TDR; split a thread's directions over
-  // launches if that shows up
+  // launches if that shows up. And a launch that cannot shrink lasts as long as its costliest threads: the CUDA
+  // backend's suns by time of day (run.cpp) give a word 32 suns of one height, so with every box at tau 1 the lowest
+  // suns' threads run on while the others have ended (longest launch 203 -> 422 ms, the case 105 -> 220 s); launch
+  // word ranges of like suns for more sensors (D, nDir and bytes offset: no kernel change) if such scenes matter
   const bool any = g.bytes;
   const double targetMs = any ? 30 : 150;
   const size_t nMin = any ? std::max<size_t>(1, (size_t(1) << (g.optix ? 13 : 11)) / g.nWords) : 1024;

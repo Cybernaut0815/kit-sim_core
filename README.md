@@ -165,9 +165,12 @@ with [tinybvh](third_party/tinybvh) and traversed in `src/rt_cuda.cuh`. A proces
 `-v` names it (`info: ray tracing: optix`, or `cuda (OptiX: <why not>)`), and so does `daylight::gpu_backend_name()`.
 The CUDA backend needs nothing but CUDA: it is what runs in containers on WSL2, on drivers without the OptiX
 library and in builds without the SDK (`-DDAYLIGHT_OPTIX=OFF`; `AUTO`, the default, builds OptiX in when `optix.h` is
-found; `ON` insists). Both give the same results up to rays that graze an edge within float error
-([validation.md](docs/validation.md)); OptiX is the faster one on RTX cards (on an RTX 2060 the CUDA backend takes 2
-to 3 times as long for visibility, 4 to 6 times for views and reflected light: [performance.md](docs/performance.md#the-cuda-backend)).
+found; `ON` insists). Both give the same results up to rays that graze an edge within float error and the last bits
+of sums added in another order ([validation.md](docs/validation.md)). On an RTX 2060 the CUDA backend takes 0.7 to 1
+times OptiX's time for sun and sky visibility among many occluders (the bench's box soup), 2 times where occluders
+are few and far (a city's facades), 3 times inside closed rooms, about 4 times for views and reflected light, and on
+a building model of 17 M triangles 2 times for a year, 4 to 5 for a single day:
+[performance.md](docs/performance.md#the-cuda-backend).
 On Linux the tools are `daylight` and `views`, the library `libdaylight_c.so`.
 
 ## Deployment

@@ -20,7 +20,15 @@
 //   this loop at 3 M and 12 M triangles) or with float boxes (closest hits 2 x slower); a 64-register cap, a higher
 //   SAH triangle cost and an fma box test (each within 3 %); a thread's 32 rays in one loop, a lane starting its next
 //   ray while the warp's others are on theirs (box soup 4.5 % faster, a city 4.5 % slower; with the Blocker no faster
-//   on the soup).
+//   on the soup). In a second round, by the counter build's counts first: tinybvh's spatial splits (nodes per ray:
+//   the soup +25 %, a city +24 % with 3.5 x the triangles, closest hits in 12 M triangles +20 % with 2 x the
+//   triangles; a tessellated sphere, views and the reflected light in 0.3 M triangles 3-14 % fewer; builds take up
+//   to 2.4 x as long); leaves of another size (tinybvh's c_int 0.5: 0.6-6 % fewer nodes, 45-100 % more triangles; 2:
+//   no change but on the sphere, 4 % more nodes for 26 % fewer triangles); a closest-hit ray skipping stacked nodes
+//   behind its hit (0.3-3.6 % of its fetches); a second Blocker (the one before would have blocked 0-8 % of the walks
+//   after a miss); the box reciprocals and the barycentrics computed only where used (at most 2.6 %); the launch grid
+//   transposed, all of a sensor block's words before the next block (with 8 words to a thread: the soup 10 % faster,
+//   the sphere 4.6 % slower).
 // - first-hit rays test the triangle that blocked the thread's ray before, first (Blocker, rt::trace).
 #include "bvh.h"
 

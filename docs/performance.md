@@ -41,14 +41,15 @@ Closest hits have no first-hit exit, so the pass depends on the geometry far mor
 puts 833 k random boxes on 1 km^2, overlapping ~250 deep, the worst case for closest hits (30x slower per path than
 the city-like 10 k boxes; the visibility pass does not notice). A second bounce adds 5-10 % in the city-like scene and
 16-49 % on `--bench` (one thread runs a sensor's paths, so the ~4 % that survive the Russian roulette at the second
-reflection keep most warps busy for another segment among the dense boxes); interiors, where paths stay long, pay more.
-Time is linear in M. With bounces, slots that differ in rho or glass give the GAS a hit record per slot (as a
+reflection keep most warps busy for another segment among the dense boxes); interiors, where paths stay long, pay
+more. Time is linear in M. With bounces, slots that differ in rho or glass give the GAS a hit record per slot (as a
 transmitting slot does: ~20 % more GAS memory, a few % slower visibility) under a resident-scene key of its own, so a
 server that switches bounces on and off for such a model rebuilds it each time or parks both. At sky density 4 the
-rows (2306 bins, 9 kB per sensor) cut chunks to 29 k sensors (35 chunks instead of 3), which costs the city-like scene
-nothing but slowed both passes of `--bench` (launch tails, there and in the visibility's smaller launches). Without
-`--bounces` the pass does not run and the visibility keeps its kernel (byte mode has its own raygen): `--bench` best of
-3 against the build before reflected light, interleaved, 1.37 vs 1.36 GRays/s (both throttled at 88 C).
+rows (2306 bins, 9 kB per sensor) cut chunks to 29 k sensors (35 chunks instead of 3; 4 since chunks hold whole sensor
+blocks), which costs the city-like scene nothing but slowed both passes of `--bench` (launch tails, there and in the
+visibility's smaller launches). Without `--bounces` the pass does not run and the visibility keeps its kernel (byte
+mode has its own raygen): `--bench` best of 3 against the build before reflected light, interleaved, 1.37 vs 1.36
+GRays/s (both throttled at 88 C).
 
 Own planes (a sensor in the plane of a large triangle, [input.md](input.md)): a visibility hit under 1/32 m above the
 sensor's plane has its triangle fetched (any other hit costs one comparison), and only a hit on an own plane has the
@@ -133,29 +134,39 @@ loads, not by the directions it recomputes (jitter off changed nothing). View mo
 
 `DAYLIGHT_BACKEND=cuda` runs the same ray programs on the CUDA cores instead of the RT cores: a two-wide BVH built on
 the host ([tinybvh](../third_party/tinybvh), binned SAH; 64-byte nodes holding both child boxes), walked in
-`src/rt_cuda.cuh`. Both backends from one exe on the RTX 2060 (feature/cuda-backend), interleaved A-B-B-A, the best
-of two runs each, every run started at 84 C or cooler (the GPU idled at 80-87 C with other applications on it, so
-OptiX itself ran 25-30 % under the tables above: read the ratios, not the absolute numbers):
+`src/rt_cuda.cuh`. Both backends from one exe on the RTX 2060 (feature/cuda-perf, 2026-12-04), interleaved A-B-B-A,
+the best of four runs each. The GPU idled at 85-90 C with other applications on it and the driver held its clock down
+(software thermal slowdown), so OptiX itself ran under the tables above: read the ratios, not the absolute numbers. Runs
+with the clock under 700 MHz were thrown away and repeated. The last column is the ratio before the second round of
+work on the tracer (below), as measured on 2026-12-03 (the best of two runs):
 
-| case | rays or paths | OptiX | CUDA | CUDA rate | CUDA time / OptiX time |
-|---|---|---|---|---|---|
-| `--bench 100000 300000` (EPW) | 0.47 G | 0.20 s | 0.55 s | 0.86 GRays/s | 2.8 |
-| `--bench 1000000 3000000` (EPW) | 4.7 G | 2.24 s | 5.48 s | 0.86 GRays/s | 2.4 |
-| `--bench` (1 M sensors, 12 M triangles, EPW) | 4.7 G | 3.21 s | 8.92 s | 0.53 GRays/s | 2.8 |
-| byte mode, one porous slot, `--bench 100000 120000` | 0.47 G | 0.23 s | 0.47 s | 1.0 GRays/s | 2.0 |
-| the same, `--bench` (12 M triangles) | 4.7 G | 4.61 s | 9.73 s | 0.49 GRays/s | 2.1 |
-| a city: 32 x 32 box buildings, 156,672 facade quads of 2 m as sensors, 313,344 triangles | 0.74 G | 0.18 s | 0.51 s | 1.4 GRays/s | 2.9 |
-| 100,000 sensors inside a closed shell, sky density 2: an icosphere of 327,680 triangles / a box of 65,488 quads (`validate/leak.py`) | 0.56 G | 0.32 / 0.23 s | 1.40 / 1.15 s | 0.40 / 0.49 GRays/s | 4.4 / 5.0 |
-| `--bench 200000 120000 --bounces 1` (clear sky), the reflected-light pass | 0.20 G paths | 0.54 s | 3.35 s | 61 M paths/s | 6.2 |
-| `--bench 1000000 120000 --bounces 1`, the reflected-light pass | 1.0 G paths | 2.92 s | 14.9 s | 69 M paths/s | 5.1 |
-| `views --bench 100000 1000000` | | 0.20 s | 0.83 s | | 4.2 |
-| `views --bench` (1 M facade sensors, 10 M triangles) | 3.66 G | 2.61 s | 11.6 s | 0.32 GRays/s | 4.4 |
+| case | rays or paths | OptiX | CUDA | CUDA rate | CUDA time / OptiX time | before |
+|---|---|---|---|---|---|---|
+| `--bench 100000 300000` (EPW) | 0.47 G | 0.22 s | 0.17 s | 2.8 GRays/s | 0.77 | 2.8 |
+| `--bench 1000000 3000000` (EPW) | 4.7 G | 2.52 s | 1.87 s | 2.5 GRays/s | 0.74 | 2.4 |
+| `--bench` (1 M sensors, 12 M triangles, EPW) | 4.7 G | 3.16 s | 2.91 s | 1.6 GRays/s | 0.92 | 2.8 |
+| byte mode, one porous slot, `--bench 100000 120000` | 0.47 G | 0.26 s | 0.19 s | 2.6 GRays/s | 0.73 | 2.0 |
+| the same, `--bench` (12 M triangles) | 4.7 G | 3.79 s | 3.69 s | 1.3 GRays/s | 0.97 | 2.1 |
+| a city: 32 x 32 box buildings, 156,672 facade quads of 2 m as sensors, 313,344 triangles | 0.74 G | 0.19 s | 0.38 s | 1.9 GRays/s | 2.0 | 2.9 |
+| 100,000 sensors inside a closed shell, sky density 2: an icosphere of 327,680 triangles / a box of 65,488 quads (`validate/leak.py`) | 0.56 G | 0.23 / 0.21 s | 0.73 / 0.59 s | 0.76 / 0.94 GRays/s | 3.2 / 2.8 | 4.4 / 5.0 |
+| `--bench 200000 120000 --bounces 1` (clear sky), the reflected-light pass | 0.20 G paths | 0.61 s | 2.70 s | 74 M paths/s | 4.4 | 6.2 |
+| `--bench 1000000 120000 --bounces 1`, the reflected-light pass | 1.0 G paths | 2.61 s | 10.6 s | 94 M paths/s | 4.1 | 5.1 |
+| `views --bench 100000 1000000` | | 0.23 s | 0.98 s | | 4.2 | 4.2 |
+| `views --bench` (1 M facade sensors, 10 M triangles) | 3.66 G | 2.63 s | 11.6 s | 0.32 GRays/s | 4.4 | 4.4 |
 
-Visibility takes 2 to 3 times OptiX's time, closest hits (views, reflected light) 4 to 6 times: they have no first-hit
-exit and no blocker to remember. The scene costs more memory and a host-side build: at 12 M triangles 981 MB (48 bytes
-a triangle, 64 a node) against OptiX's 596 MB, built in 4.4 s against 0.44 s (both with the GPU throttled); bhs.usd
-(17.2 M triangles, `validate/big.py`) 1266 MB against 357 MB, 3.9-4.9 s against 0.27 s, and its June day (`S1`, 5.35 G
-rays) traced in 15.4 s where OptiX took 3.4-4.5 s on other days.
+On the bench's box soup the CUDA backend now takes less time than OptiX (0.7 to 1 times): with the suns by time of day
+nearly every sun ray is answered by the blocker, one triangle test and 0.6 nodes fetched per ray (0.3 M triangles; 1.9
+at 12 M), where OptiX walks its tree for each. Where occluders are few and far (the city's facades: 2 times OptiX's
+time) or every ray ends on another small triangle (the closed shells: 3 times) the blocker saves less. Closest hits
+(views, reflected light) take 4 to 4.4 times: they have no first-hit exit and no blocker to remember. A building
+model's own faces do worse than the bench where the sky's rays outnumber the suns' (a day: 4.5 to 5 times; a year:
+1.9; a building model, below). Against the first round's tracer in the same session, CUDA time: the soups 66-73 %
+less, byte mode 63-67 %, the closed shells 55-60 %, the city 35 %, reflected light 20 %, views unchanged; OptiX gained
+by the sensor order alone (below).
+
+The scene costs more memory and a host-side build: at 12 M triangles 981 MB (48 bytes a triangle, 64 a node) against
+OptiX's 596 MB, built in 3.8-4.3 s against 0.44-0.48 s; bhs.usd (17.2 M triangles, `validate/big.py`) 1266 MB against
+357 MB, 3.0-6.0 s against 0.22-0.27 s.
 
 What the traversal owes its speed to, each measured on the cases above against the build before it:
 
@@ -173,25 +184,112 @@ What the traversal owes its speed to, each measured on the cases above against t
   blocks, so the result is the walk's, except for rays that graze the remembered triangle's edge outside the boxes
   the walk would enter (bhs.usd `S1`: 179 of 17.2 M sensors differ from the OptiX run, 187 without the blocker).
 
+- **The suns by time of day.** The blocker holds while a thread's consecutive rays lie close together. In step order
+  consecutive suns are an hour apart, about 15 degrees; taken by minute of day, the days running back and forth, they
+  are a day apart, 0.4 degrees at most. Nodes fetched per ray: the box soup 3.5 -> 1.2, the city 16.5 -> 8.6, a closed
+  room 20.6 -> 13.4; time: the soups 58-67 % less, byte mode 65 %, 12 M triangles 55 %, the city 41 %, the room 28 %,
+  the sphere 6.5 %. Host only (`run.cpp` permutes the sun part of the direction table, bit and byte dumps go back to
+  step order); sums move in their last bits. OptiX keeps the step order. One case pays for it: byte mode where no ray
+  ends (launches, below).
+- **Two direction words to a thread,** one blocker through both, so only every second word starts without a guess:
+  the box soup 10 % faster at 0.3 M triangles, 22 % at 12 M. Not more: with 4 / 8 words the soup gains 16 / 18 %, but
+  that many times the directions are in flight at once and the triangles they hit fall out of the GPU's cache (the
+  tessellated sphere 3.2 / 4.5 % slower, 200,000 faces of bhs.usd 7.8 % slower with 8).
+- **Nodes on a 64-byte boundary** (the header padded to 64 bytes): a node's four loads touch one cache line, not two
+  for every other node. 12 M triangles 15 % less, 0.3 M 6 %, views and reflected light 3 %.
+- **The reflected light's samples in an order a warp shares.** Every sensor turns the same Hammersley points by its
+  own two amounts; at step j a thread takes the sample its turn brings into the cell of point j, so a warp's 32
+  sensors send their paths off nearly the same way and, on one surface, walk the tree together: 8-10 % less. Each warp
+  starts its round through the cells somewhere else (by its place in the device's sensor arrays), so that a launch's
+  warps look every way at every step: with one cell for all of them a launch's time followed the step's direction
+  (launches, below); the offsets cost 1 % of the time, a tenth of the gain. Every sensor still traces each of its
+  samples once (rows add up in another order: last float bits); a sample count that is no power of two keeps the given
+  order.
+
+**Sensor order, on both backends.** A warp traces 32 neighbours of the sensor array, and pays where they lie far
+apart or face different ways: they cull different directions and walk different nodes. `run.cpp` sorts a block of
+consecutive sensors (2^18, or a default chunk's where that is fewer) by the cube face its normals point to, then by
+the Morton code of the positions, where that halves the median box diagonal of the block's warps at least, and writes
+every result back to its sensor's row (the goldens stay byte for byte). The blocks are those of the whole sensor
+array, whatever the chunks are: the order on the device, from which the CUDA backend's reflected light takes its
+warps, does not depend on the chunking, and no number does. (A block is as large as a default chunk of the run, which
+a series makes smaller: the same model with `--timeseries` may be sorted in other blocks, and the CUDA backend's
+reflected light then differs in its last float bits.) Chunks hold whole blocks, so their rows of a series or a dump
+are written through, to a pipe as well; chunks cut smaller (`Options::chunkBytes`, a GPU short of memory) end inside
+sorted blocks and write each row at its place in the file, which then has to be one on disk (a 3.6 GB series of
+600,000 sensors: 35 -> 49 s).
+CUDA / OptiX time, the same exe with and without the sort: sensors in no order, the closed shells of `leak.py`,
+48 / 37 % less (the sphere) and 43 / 19 % (the box), 200,000 shuffled faces of bhs.usd 35 / 32 %; the bench's grid,
+given row by row, 11 / 4-8 %, its byte mode 13 / 5 %, its reflected light 10 / 13 % (OptiX with 1 M sensors among
+12 M triangles: 13 %, byte mode 19 %). A
+model's own face order stays where it is the tighter one: the same faces of bhs.usd in mesh order have warps 5 times
+tighter than sorted ones, and sorted all the same they ran 12-16 % slower on CUDA; the test leaves them (-0.3 /
++0.3 %) and the city's facades (+0.5 / -0.7 %; sorted, the city gained 10 % on CUDA: the test knows positions only). By
+Morton code alone the city was 21 % slower: neighbours in space, across a street, face each other.
+
+**Counting instead of timing.** `cmake --preset vs2022-stats && cmake --build --preset release-stats` builds the CUDA
+tracer with counters into `build-stats/` (`DAYLIGHT_RT_STATS`; slow, never shipped): `-v` then prints, per ray program
+and ray mode, the rays, nodes fetched, leaves, triangle tests and what the blocker saved or could have, and every
+build of a tree prints it in numbers (nodes, leaves by size, depth, SAH cost, build phases). Counts do not move with
+the GPU's temperature; the second round's steps were chosen by them and then timed.
+
 Measured and not kept: an 8-wide BVH, compressed (Ylitie, Karras & Laine 2017: a third faster on the small box soup
 before the steps above, but 39 % slower on the city, 50 % on views, and against the final loop 1.9x slower at 3 M
 triangles, 3.2x at 12 M) or with float boxes (the city 26 % slower, reflected light 2x); a 64-register cap, a higher
 SAH triangle cost, an fma box test (each within 3 %); a thread's 32 rays in one loop, a lane starting its next ray
-while the warp's others are still on theirs (the soup 4.5 % faster, the city 4.5 % slower; with the blocker no gain
-on the soup); the blocker as a whole leaf (the city 6 % slower) or given up after two failures in a row (the soup
-kept 18 % of its 48 %). Not tried: sensors in Morton order (a warp is 32 neighbours in the mesh's own order), the
-stack in shared memory.
+while the warp's others are still on theirs (the soup 4.5 % faster, the city 4.5 % slower; with the blocker no gain on
+the soup); the blocker as a whole leaf (the city 6 % slower) or given up after two failures in a row (the soup kept 18
+% of its 48 %). In the second round, by the counts first: tinybvh's spatial splits (nodes per ray: the soup +25 %, the
+city +24 % with 3.5 times the triangle tests, closest hits in 12 M triangles +20 % with twice the triangle tests; the
+sphere, views and the reflected light in 0.3 M triangles 3-14 % fewer; builds up to 2.4 times as long); leaves of
+another size (SAH triangle cost 0.5: 0.6-6 % fewer nodes, 45-100 % more triangle tests; 2: no change but on the
+sphere, 4 % more nodes for 26 % fewer triangle tests); a closest-hit ray skipping stacked nodes behind its hit
+(0.3-3.6 % of its fetches); a second remembered blocker (the one before would have blocked 0-8 % of the walks after a
+miss); box reciprocals and barycentrics computed only where used (2.6 % at most); the launch grid transposed, all
+direction words of a sensor block before the next block (with 8 words to a thread: the soup 10 % faster, the sphere
+4.6 % slower); launches aimed at 600 ms instead of 150 (no change). Not tried: a launch per direction word with the
+blocker kept per sensor between launches (every word would start with a guess, with one word's directions in flight),
+a GPU builder for the build time, the stack in shared memory.
 
 **Launches.** Both backends share the sub-launch policy that keeps a launch well under the 2 s Windows TDR; `-v`
 prints the longest one (`info: longest launch N ms`). Two limits came with the CUDA backend, whose rays cost more: a
 byte-mode launch starts at 2^11 threads there (2^13 on OptiX), and the reflected-light pass, on both backends, first
 launches one sample of 2^14 sensors and then sizes its launches in sensors (down to 2^13, up to the whole chunk, the
-usual case) before it adds samples. The worst cases, with the GPU throttled (91 C, 300-960 MHz, times 2-4x those of a
-cool card), longest launch on OptiX / CUDA: every `--bench` box porous at tau 1 (10,000 sensors, 0.3 M triangles)
-59 / 206 ms (2.8 s on CUDA before the limit, OptiX 0.63 s at 300 MHz); `--bench 100000 12000000 --bounces 1
---bounce-samples 64` 450 / 452 ms (1.85 s before); the same with 1 M sensors 825 / 1153 ms; `views --bench`
-367 / 485 ms. bhs.usd ran all four `big.py` cases on CUDA (June day 15 s, annual 582 s, vertices 45 s, one bounce at
-256 samples 1367 s where OptiX took 36-113 s: interiors, every path a closest hit in 17 M triangles, the GPU at 94 C).
+usual case) before it adds samples. The worst cases on a GPU started at 82 C (87-90 C and a clock of 960-1850 MHz
+while they ran), longest launch on OptiX / CUDA: every `--bench` box porous at tau 1 (10,000 sensors, 0.3 M triangles)
+44 / 422 ms; `--bench 100000 12000000 --bounces 1 --bounce-samples 64` 228 / 296 ms; the same with 1 M sensors 209 /
+623 ms; `views --bench` 43 / 50 ms. A launch lasts as the GPU's clock lets it: where the driver pins a hot laptop's at
+300 MHz in mid-run, the launches in flight take 10-20 times what they were sized for on CUDA, 3-6 times on OptiX (the
+two 12 M cases above then: 1.7 and 2.9 s on CUDA, 0.45 and 0.62 s on OptiX; the first round's tracer in that state 1.3
+s), which no launch size chosen beforehand prevents.
+
+The second round's orders changed two launch lengths. With the reflected light's sample order and one cell for all
+sensors, a launch took as long as its step's direction made it: sized by step 0 (along the normals, the cheapest), the
+launches after it ran 4.4 times as long as they were sized for (425 ms); each warp's own offset puts every direction
+into every launch, and the longest is 105 ms again. And the suns by time of day give a byte-mode thread 32 suns of one
+height. Where every ray costs so much that launches stay at their smallest (the porous boxes above), a launch then
+lasts as long as its lowest suns' threads while most of the GPU waits: 422 ms where the first round's tracer took 203,
+and the whole case 220 s for 105 s (OptiX 3.8 s). Byte mode with rays that end (one porous slot of the 16) takes 65 %
+less time by the same order (0.3 M triangles; with the whole round 63-67 %, the table above). Not done: launching the
+words of like suns together, for more sensors at a time.
+
+**A building model.** bhs.usd (interiors, 17.2 M triangles, its faces the sensors in the mesh's order; `big.py`) is
+the hardest scene here for the CUDA backend, and the second round moved only its suns. Trace time OptiX / CUDA, with
+each run's mean clock, since runs of that length seldom meet the same one; the first round's tracer ran back to back
+with the final one where its clock is like it:
+
+| case | OptiX | CUDA | CUDA time / OptiX time | CUDA, first round |
+|---|---|---|---|---|
+| a June day (`S1`: 5.4 G rays, 20 suns and the sky) | 2.2 s at 1120 MHz, 3.5 s at 840 MHz | 11.2 s at 1110 MHz, 15.8 s at 870 MHz | 4.5-5 | 10.9 s at 1040 MHz |
+| the same on the vertices (`V1`) | 3.4 s at 850 MHz | 9.7 s at 1090 MHz, 12.1 s at 920 MHz | 3.6 | 9.4 s at 1080 MHz |
+| a year (`A6`, 81 G rays) | 145 s at 420 MHz (November's build) | 278 s at 475 MHz | 1.9 | 582 s at 460 MHz |
+| a June day and one bounce at 256 paths (`B1`): the day + the reflected light | 3.1 + 16.9 s at 1070 MHz | 40.5 + 369 s at 440 MHz | no like clocks | 163 + 1367 s at 320 MHz |
+
+A day's rays are nearly all sky rays from interior faces, each ending on a small triangle close by: the closed shells'
+case with a deeper tree, and the suns' order does nothing for them (no change within the runs' spread). A year is
+94 % sun rays and took half the first round's time. The reflected light ran with the GPU at 92 C and the clock held
+down for all of its six minutes (OptiX's 20 s ended before the driver stepped in), so its ratio is not one of the
+tracers, and neither is its gain on the first round's run, which was held down further.
 
 In-process the scene stays resident as on OptiX; a CLI run pays the host build each time.
 

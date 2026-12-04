@@ -15,6 +15,11 @@
 //   for a first hit (a sensor among overlapping geometry finds its occluder close by: 40 % less time on the bench's
 //   box soup), t shrinking for the closest; boxes tested in [tmin, t] widened by 4 ulps for float error. The stack
 //   holds 64 entries: bvh.cpp refuses deeper trees.
+//   One loop, a step a turn (a node, or a leaf's next triangle): a warp's 32 rays are each on their own way, and none
+//   waits for another's way down or another's leaf. The two nested loops of Aila & Laine 2009 (nodes until every lane
+//   is at a leaf, then the leaves) made a lane at a leaf of two triangles wait for the largest in the warp (a bridge's
+//   stay cables: 208 in one) and cost time on every case measured: a bridge with its sensors on it 32 %, a
+//   tessellated sphere 30 %, a room 18 %, a box soup 9-15 %, reflected light 14 %, byte mode 5 %, a city 2 %.
 //   Measured on an RTX 2060 and not kept: an 8-wide BVH, compressed (Ylitie et al. 2017: fewer nodes per ray, but
 //   unpacking them costs more than it saves; 39 % slower on a city of separate boxes, 1.9 x and 3.2 x slower than
 //   this loop at 3 M and 12 M triangles) or with float boxes (closest hits 2 x slower); a 64-register cap, a higher
@@ -28,7 +33,15 @@
 //   behind its hit (0.3-3.6 % of its fetches); a second Blocker (the one before would have blocked 0-8 % of the walks
 //   after a miss); the box reciprocals and the barycentrics computed only where used (at most 2.6 %); the launch grid
 //   transposed, all of a sensor block's words before the next block (with 8 words to a thread: the soup 10 % faster,
-//   the sphere 4.6 % slower).
+//   the sphere 4.6 % slower). In a third round, on that bridge (47 nodes and 92 triangles a walk): a direction word's
+//   32 suns through the tree as one fan, a box tested once against the bounds of all of them and only leaves per ray
+//   (the suns of one hour on 32 days span 12 degrees: 356 leaf boxes a ray instead of 6, 7 x slower); a word's rays
+//   sharing each node fetch behind a mask per ray (4.8 x fewer fetches, 20-35 % slower); a sensor's rays started from
+//   a list of what hangs off the boxes that hold its origin, less what lies behind its plane or off the word's
+//   directions (node visits a walk 47 -> 20 and no faster: a warp's 32 sensors go down those boxes together, one
+//   cached fetch a step and no lane waiting; with a box copy per entry and thread 31 % slower); a leaf's triangles
+//   loaded two / four at a time (91 / 121 registers; +6 % with split triangles, else 5 % / 20 % slower). A node of
+//   twice the bytes cost 6-18 %: the tree's size in memory is not what the time hangs on.
 // - first-hit rays test the triangle that blocked the thread's ray before, first (Blocker, rt::trace).
 #include "bvh.h"
 
@@ -178,6 +191,7 @@ struct Tally {
     const unsigned other = failed != ~0u ? b->old : b->gone;
     if (other != ~0u && other != failed && blocks(r, tris, other, cull, tmin, tmax)) ++c[failed != ~0u ? kStOldHit : kStGoneHit];
   }
+  __forceinline__ __device__ void at(uint2 cur) { if (cur.y) ++c[kStLeaves]; }   // the walk's next stop
   __forceinline__ __device__ void push(int sp, float entry) { near[sp - 1] = entry; if (unsigned(sp) > c[kStSp]) c[kStSp] = unsigned(sp); }
   __forceinline__ __device__ void pop(int sp, uint2 cur, float tcur) {
     if (m != kClosest || !(near[sp] > tcur * 1.00000048f)) return;
@@ -238,10 +252,10 @@ static __forceinline__ __device__ HitObj trace(float3 o, float3 d, float tmin, f
   uint2 stack[64];   // (ref, count): count 0 = a node, else a leaf of count triangles from ref
   int sp = 0;
   uint2 cur = make_uint2(0, hd.nNodes ? 0u : hd.nTris);   // the root, or the one leaf of a small scene
+  RT_STATS(st.at(cur);)
   for (;;) {
-    // Inner nodes until this ray is at a leaf: a warp's rays leave this loop together, so the triangle tests after it
-    // run with most of its lanes at work (the while-while loop of Aila & Laine 2009).
-    while (cur.y == 0) {   // a node: enter its children the ray meets, the nearer first
+    // A step a turn, a node or a triangle: no lane of the warp waits for another's way down or another's leaf (see above).
+    if (cur.y == 0) {   // a node: enter its children the ray meets, the nearer first
       const float4* nd = nodes + 4 * size_t(cur.x);
       const float4 a = __ldg(nd), b = __ldg(nd + 1), c = __ldg(nd + 2), e = __ldg(nd + 3);
       const float tl = r.box(make_float3(a.x, a.y, a.z), make_float3(b.x, b.y, b.z), tmin, tcur);
@@ -261,31 +275,34 @@ static __forceinline__ __device__ HitObj trace(float3 o, float3 d, float tmin, f
         cur = stack[--sp];
         RT_STATS(st.pop(sp, cur, tcur);)
       }
-    }
-    RT_STATS(++st.c[kStLeaves];)
-    for (unsigned k = cur.x; k < cur.x + cur.y; ++k) {
+      RT_STATS(st.at(cur);)
+    } else {   // the leaf's next triangle
+      const unsigned k = cur.x++;
+      --cur.y;
       const float4* q = tris + 3 * size_t(k);
       const float4 a = __ldg(q), b = __ldg(q + 1), c = __ldg(q + 2);
       const float3 v[3] = {make_float3(a.x, a.y, a.z), make_float3(b.x, b.y, b.z), make_float3(c.x, c.y, c.z)};
       float t, b1, b2;
       bool front, own;
       RT_STATS(++st.c[kStTris];)
-      if (!tri(r, v, cull, t, b1, b2, front, own) || !(t >= tmin && t <= tcur)) continue;
-      if (M == kTransmit && (__float_as_uint(b.w) & kTriTranslucent)) {
-        if (!own) continue;   // the other triangle on this edge crosses it
-        if (transmit(params.slots[__float_as_uint(b.w) & ~kTriTranslucent], Crossing{v, d, front}, *T)) continue;
+      bool got = tri(r, v, cull, t, b1, b2, front, own) && t >= tmin && t <= tcur;
+      if (got && M == kTransmit && (__float_as_uint(b.w) & kTriTranslucent))   // not own: the other triangle on this edge crosses it
+        got = own && !transmit(params.slots[__float_as_uint(b.w) & ~kTriTranslucent], Crossing{v, d, front}, *T);
+      if (got) {
+        h.t = t; h.b1 = b1; h.b2 = b2; h.q = q; h.fr = front;
+        RT_STATS(st.hit = true;)
+        if (M != kClosest) {
+          if (ask && (M == kOcclude || !(__float_as_uint(b.w) & kTriTranslucent))) { bl->tri = k; RT_STATS(st.blocked = true;) }
+          return h;
+        }
+        tcur = t;
       }
-      h.t = t; h.b1 = b1; h.b2 = b2; h.q = q; h.fr = front;
-      RT_STATS(st.hit = true;)
-      if (M != kClosest) {
-        if (ask && (M == kOcclude || !(__float_as_uint(b.w) & kTriTranslucent))) { bl->tri = k; RT_STATS(st.blocked = true;) }
-        return h;
+      if (cur.y == 0) {   // the leaf's last
+        if (sp == 0) return h;
+        cur = stack[--sp];
+        RT_STATS(st.pop(sp, cur, tcur); st.at(cur);)
       }
-      tcur = t;
     }
-    if (sp == 0) return h;
-    cur = stack[--sp];
-    RT_STATS(st.pop(sp, cur, tcur);)
   }
 }
 

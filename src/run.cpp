@@ -3,6 +3,7 @@
 #include "internal.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -11,6 +12,8 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <numeric>
+#include <sys/stat.h>
 
 namespace daylight {
 namespace {
@@ -543,15 +546,18 @@ static bool run_daylight(const std::vector<SimulationMeshView>& meshes, const We
   size_t chunkBytes = opt.chunkBytes;
   // series .npy [nSens x Tup] f4; bits .npy [nSens x nWords] u4, or with a transmitting slot transmittance [nSens x nDir] u1
   File sf(nullptr, std::fclose), bf(nullptr, std::fclose);
+  long sf0 = 0, bf0 = 0;   // where their rows start
   std::vector<double> seriesHoys;
   if (series) {
     sf.reset(std::fopen(opt.seriesPath.c_str(), "wb"));
     if (!sf || !npy_write_header(sf.get(), nSens, static_cast<size_t>(Tup), "<f4")) { err = "cannot write " + opt.seriesPath; return false; }
+    sf0 = std::ftell(sf.get());
     for (size_t t = 0; t < T; ++t) if (colOf[t] >= 0) seriesHoys.push_back(steps[t].hoy);
   }
   if (!opt.dumpBitsPath.empty()) {
     bf.reset(std::fopen(opt.dumpBitsPath.c_str(), "wb"));
     if (!bf || !npy_write_header(bf.get(), nSens, translucent ? nDir : nWords, translucent ? "<u1" : "<u4")) { err = "cannot write " + opt.dumpBitsPath; return false; }
+    bf0 = std::ftell(bf.get());
   }
   Gpu* g = nullptr;   // none without directions: no rays, the values stay 0
   Scene sc;           // the run's scene: its centre (the sensors' too), triangles and thin solids
@@ -583,7 +589,8 @@ static bool run_daylight(const std::vector<SimulationMeshView>& meshes, const We
     // the series tile when asked for). The last run's go first; then parked scenes beyond --gpu-scenes or in the way;
     // then chunks shrink down to 32 MiB (the numbers do not depend on the chunking); else the run fails with its numbers.
     const size_t buffers = 1 + (reflect ? 1 : 0) + (series ? 1 : 0);
-    if (!run_admission(*g, nSens, perSensor, buffers * perSensor + sizeof(double), 0, opt.residentScenes, chunkBytes, err)) return false;
+    const size_t ids = reflect ? nSens * sizeof(uint32_t) : 0;   // the sorted sensors' own indices (below)
+    if (!run_admission(*g, nSens, perSensor, buffers * perSensor + sizeof(double), ids, opt.residentScenes, chunkBytes, err)) return false;
   }
   // A thin solid's exit face passes everything. With --cull-backfaces a closed solid is crossed through one front face
   // anyway (the other is culled): tau once without the rule, whichever way it is wound.
@@ -635,10 +642,108 @@ static bool run_daylight(const std::vector<SimulationMeshView>& meshes, const We
       std::fprintf(stderr, "info: %zu of %zu optics slots transmit (%zu thin solids)\n", nLit, slots.size(), nThin);
     }
   }
+  // The GPU traces 32 neighbours of the device arrays together (a warp), which pays where they lie together: they cull
+  // the same directions and walk the same nodes. So a block of consecutive sensors (2^18, or as many as a chunk of the
+  // default Options::chunkBytes holds, where that is fewer) is sorted by the
+  // cube face its normals point to, then by the Morton code of the positions, where that makes its warps tighter: their
+  // median box diagonal half as long, at least. Sensors in no order take that (closed shells: 1.7-1.9 x faster on the CUDA
+  // backend, 1.2-1.6 x on OptiX; 200,000 shuffled faces of bhs.usd 35 % less), and grids given row by row (10 %). A
+  // model's own face order stays where it is the tighter one: its warps are a few faces of one element (the same faces
+  // of bhs.usd in mesh order: 5 x tighter than sorted, and 12 % slower when sorted all the same).
+  // place[k] = the sensor at place k of the device arrays. Every result goes back to its sensor's row and the reflected
+  // light is seeded by the sensor (gpu_set_scene's ids). The CUDA backend's reflected light adds a sensor's samples up
+  // in an order that hangs on its place (rt_sample: last float bits), so the blocks are those of the whole array,
+  // whatever the chunks are: no number depends on the chunking. (A block's size is the run's: with a series, whose
+  // rows make the chunks smaller, other blocks are sorted than without, and those last bits may differ.) Chunks hold
+  // whole blocks where they can (their rows are then written through, writeRows below) and, of 32 sensors or more,
+  // start at whole warps, which rt_sample's order is made for; smaller ones, of a smaller Options::chunkBytes or a GPU
+  // short of memory, end inside the blocks.
+  // ponytail: each block alone (millions of sensors in no order end up less tight than a sort of them all would
+  // leave them), 10 Morton bits per axis of its extent, and the test knows positions only: facades in mesh order stay,
+  // though sorting them by face gained 10 % on a city of boxes, and so does a grid with --sides both (front and back of
+  // an element side by side: 16 points to a warp); weigh a warp's faces in if such runs matter
+  const size_t kBlock = std::clamp((Options().chunkBytes / perSensor) & ~size_t(31), size_t(32), size_t(1) << 18);
+  size_t ncMax = std::max<size_t>(1, chunkBytes / perSensor);
+  if (ncMax >= kBlock) ncMax -= ncMax % kBlock;
+  else if (ncMax > 32) ncMax &= ~size_t(31);
+  std::vector<uint32_t> place;
+  if (g && nSens >= 64 && nSens <= UINT32_MAX) {
+    stage = "sorting the sensors";
+    const auto tSort = Clk::now();
+    place.resize(nSens);
+    std::vector<char> sorted((nSens + kBlock - 1) / kBlock);
+    par_for(sorted.size(), [&](size_t bi) {
+      const size_t a = bi * kBlock, n = std::min(kBlock, nSens - a), nW = n / 32;
+      float3 lo = sens.p[a], hi = lo;
+      for (size_t i = a; i < a + n; ++i) {
+        const float3 p = sens.p[i];
+        lo.x = std::min(lo.x, p.x); lo.y = std::min(lo.y, p.y); lo.z = std::min(lo.z, p.z);
+        hi.x = std::max(hi.x, p.x); hi.y = std::max(hi.y, p.y); hi.z = std::max(hi.z, p.z);
+      }
+      const float q = 1023.f / std::max({hi.x - lo.x, hi.y - lo.y, hi.z - lo.z, 1e-30f});
+      const auto spread = [](float f) {   // 10 bits, two zeros between each
+        uint32_t v = static_cast<uint32_t>(f) & 1023u;
+        v = (v | v << 16) & 0x030000FFu; v = (v | v << 8) & 0x0300F00Fu; v = (v | v << 4) & 0x030C30C3u;
+        return (v | v << 2) & 0x09249249u;
+      };
+      std::vector<uint64_t> code(n);   // (face 3 bits, Morton code 30, place in the block 31): ties in the given order
+      for (size_t i = 0; i < n; ++i) {
+        const float3 p = sens.p[a + i], nr = sens.n[a + i];
+        const float ax = std::fabs(nr.x), ay = std::fabs(nr.y), az = std::fabs(nr.z);
+        const uint64_t face = ax >= ay && ax >= az ? (nr.x < 0.f ? 1u : 0u) : ay >= az ? (nr.y < 0.f ? 3u : 2u) : (nr.z < 0.f ? 5u : 4u);
+        code[i] = (face << 30 | spread((p.x - lo.x) * q) | spread((p.y - lo.y) * q) << 1 | spread((p.z - lo.z) * q) << 2) << 31 | i;
+      }
+      std::sort(code.begin(), code.end());
+      std::vector<float> d(nW);
+      const auto median = [&](bool bySort) {   // of the warps' squared box diagonals
+        for (size_t w = 0; w < nW; ++w) {
+          float3 l{FLT_MAX, FLT_MAX, FLT_MAX}, h{-FLT_MAX, -FLT_MAX, -FLT_MAX};
+          for (size_t k = w * 32; k < w * 32 + 32; ++k) {
+            const float3 p = sens.p[a + (bySort ? static_cast<size_t>(code[k] & 0x7fffffffu) : k)];
+            l.x = std::min(l.x, p.x); l.y = std::min(l.y, p.y); l.z = std::min(l.z, p.z);
+            h.x = std::max(h.x, p.x); h.y = std::max(h.y, p.y); h.z = std::max(h.z, p.z);
+          }
+          d[w] = (h.x - l.x) * (h.x - l.x) + (h.y - l.y) * (h.y - l.y) + (h.z - l.z) * (h.z - l.z);
+        }
+        std::nth_element(d.begin(), d.begin() + static_cast<ptrdiff_t>(nW / 2), d.end());
+        return d[nW / 2];
+      };
+      sorted[bi] = nW > 0 && median(true) <= 0.25f * median(false);   // half the diagonal
+      for (size_t k = 0; k < n; ++k) place[a + k] = static_cast<uint32_t>(a + (sorted[bi] ? static_cast<size_t>(code[k] & 0x7fffffffu) : k));
+      if (!sorted[bi]) return;
+      std::vector<float3> t(n);   // the block's points, then its normals, into their places
+      for (std::vector<float3>* v : {&sens.p, &sens.n}) {
+        for (size_t k = 0; k < n; ++k) t[k] = (*v)[place[a + k]];
+        std::copy(t.begin(), t.end(), v->begin() + static_cast<ptrdiff_t>(a));
+      }
+    });
+    if (std::find(sorted.begin(), sorted.end(), char(1)) == sorted.end()) place = std::vector<uint32_t>();   // every block as given
+    out.stats.prepMs += ms(tSort);
+    // A chunk that ends inside a sorted block writes its series and dump rows at their sensors' places (writeRows
+    // below), which takes a file on disk; chunks of whole blocks write through, to a pipe as well. ftell does not tell
+    // the two apart: on Windows it answers for a pipe.
+    bool cut = false;
+    for (size_t i = ncMax; i < nSens && !cut; i += ncMax) cut = i % kBlock != 0 && sorted[i / kBlock];
+    const auto onDisk = [](std::FILE* f) {
+#ifdef _WIN32
+      struct _stat64 s;
+      return !f || (_fstat64(_fileno(f), &s) == 0 && (s.st_mode & _S_IFMT) == _S_IFREG);
+#else
+      struct stat s;
+      return !f || (fstat(fileno(f), &s) == 0 && S_ISREG(s.st_mode));
+#endif
+    };
+    if (cut && !(onDisk(sf.get()) && onDisk(bf.get()))) {
+      err = "cannot write " + (onDisk(sf.get()) ? opt.dumpBitsPath : opt.seriesPath) +
+            ": the sensors are sorted for tracing and the chunks end inside the sorted blocks, which takes a file on disk";
+      return false;
+    }
+  }
   if (g) {
     // a GAS without per-slot records has one, every slot's (ids may run to 65535 per mesh): opaque, of their one rho / glass
     const std::vector<Slot> one{first == SIZE_MAX ? Slot{} : slots[first]};
-    if (!gpu_set_scene(*g, sens, D, err) || !gpu_set_slots(*g, slotted ? slots : one, err)) return false;
+    const std::vector<uint32_t> none;   // the sensors' own indices only seed the reflected light
+    if (!gpu_set_scene(*g, sens, D, err, reflect ? place : none) || !gpu_set_slots(*g, slotted ? slots : one, err)) return false;
   }
   sens = Sensors{};   // on the device now
 
@@ -665,7 +770,6 @@ static bool run_daylight(const std::vector<SimulationMeshView>& meshes, const We
 
   if (g) {
     stage = "tracing";
-    const size_t ncMax = std::max<size_t>(1, chunkBytes / perSensor);
     const unsigned flags = gpu_ray_flags(opt.cullBackfaces, translucent);
     Bounce bounce;
     bounce.N = unsigned(opt.bounces); bounce.M = unsigned(opt.bounceSamples); bounce.mf = opt.mf; bounce.north = opt.north; bounce.cancel = opt.cancel;
@@ -682,6 +786,31 @@ static bool run_daylight(const std::vector<SimulationMeshView>& meshes, const We
       // per-step sun strength (W/m2 or lux) = cumulative weight / dt; ladybug mode: sun already inside the patches
       sunW[j] = (ladybug || cidx < 0 || dtj <= 0) ? 0.f : static_cast<float>((seriesVis ? sunVis[j] : sunRad[j] * 1000.0) / dtj);
     }
+    // A chunk's rows (as the device holds them) into a file of one row per sensor: as they are, or, the sensors sorted,
+    // each at its sensor's row, lowest first. A chunk of whole blocks goes on where the one before ended, without a
+    // seek (at: where the file stands, from its first row); one that ends inside a sorted block leaves gaps for the next.
+    // ponytail: a seek per run of rows there, into gaps the file system first fills with zeros (600,000 sensors' series
+    // of 3.6 GB: 35 -> 49 s); mark the file sparse, or sort smaller blocks, if runs with small chunks write big series
+    std::vector<uint32_t> ord;
+    long long sfAt = 0, bfAt = 0;
+    const auto writeRows = [&](std::FILE* f, long row0, long long& at, const void* rows, size_t rowBytes, size_t i0, size_t nc) {
+      if (rowBytes == 0) return true;
+      if (place.empty()) return std::fwrite(rows, rowBytes, nc, f) == nc;
+      ord.resize(nc);
+      std::iota(ord.begin(), ord.end(), 0u);
+      std::sort(ord.begin(), ord.end(), [&](uint32_t x, uint32_t y) { return place[i0 + x] < place[i0 + y]; });
+      for (uint32_t k : ord) {
+        const long long to = static_cast<long long>(place[i0 + k]) * static_cast<long long>(rowBytes);
+#ifdef _WIN32
+        if (to != at && _fseeki64(f, row0 + to, SEEK_SET)) return false;
+#else
+        if (to != at && fseeko(f, static_cast<off_t>(row0 + to), SEEK_SET)) return false;
+#endif
+        if (std::fwrite(static_cast<const char*>(rows) + k * rowBytes, rowBytes, 1, f) != 1) return false;
+        at = to + static_cast<long long>(rowBytes);
+      }
+      return true;
+    };
     for (size_t i0 = 0; i0 < nSens; i0 += ncMax) {
       if (cancelled()) return false;
       const size_t nc = std::min(ncMax, nSens - i0);
@@ -695,7 +824,7 @@ static bool run_daylight(const std::vector<SimulationMeshView>& meshes, const We
         if (!gpu_reduce(*g, nc, Wq[qi].data(), opt.quantities[qi] != Quantity::SunHours, tmp.data(), err)) return false;
         const bool dc = !Wdc[qi].empty();
         if (dc && !gpu_reduce_dc(*g, nc, Wdc[qi].data(), tmp2.data(), err)) return false;
-        for (size_t i = 0; i < nc; ++i) store(i0 + i, qi, dc ? tmp[i] + tmp2[i] : tmp[i]);   // the same double sum as before
+        for (size_t i = 0; i < nc; ++i) store(place.empty() ? i0 + i : place[i0 + i], qi, dc ? tmp[i] + tmp2[i] : tmp[i]);   // the same double sum as before
       }
       out.stats.reduceMs += ms(tRed);
       if (opt.progress) opt.progress->store(double(i0 + nc) / double(nSens));
@@ -706,7 +835,7 @@ static bool run_daylight(const std::vector<SimulationMeshView>& meshes, const We
           const size_t at = d < sun0 || sunAt.empty() ? d : sun0 + sunAt[d - sun0];
           for (size_t i = 0; i < nc; ++i) byteRows[i * nDir + d] = byteBuf[at * nc + i];
         }
-        if (std::fwrite(byteRows.data(), 1, byteRows.size(), bf.get()) != byteRows.size()) { err = "write failed: " + opt.dumpBitsPath; return false; }
+        if (!writeRows(bf.get(), bf0, bfAt, byteRows.data(), nDir, i0, nc)) { err = "write failed: " + opt.dumpBitsPath; return false; }
       } else if (bf) {   // word-major on the device -> row-major [nc x nWords] rows
         if (!gpu_download_bits(*g, nc, bitsBuf, err)) return false;
         bitRows.resize(nc * nWords);
@@ -721,7 +850,7 @@ static bool run_daylight(const std::vector<SimulationMeshView>& meshes, const We
               row[d >> 5] = (row[d >> 5] & ~(1u << (d & 31))) | bit << (d & 31);
             }
           });
-        if (std::fwrite(bitRows.data(), 4, bitRows.size(), bf.get()) != bitRows.size()) { err = "write failed: " + opt.dumpBitsPath; return false; }
+        if (!writeRows(bf.get(), bf0, bfAt, bitRows.data(), 4 * nWords, i0, nc)) { err = "write failed: " + opt.dumpBitsPath; return false; }
       }
       if (series) {
         if (!gpu_reduce(*g, nc, Wg.data(), true, tmp.data(), err)) return false;
@@ -737,7 +866,7 @@ static bool run_daylight(const std::vector<SimulationMeshView>& meshes, const We
         in.Sdc = reflect ? Sdc.data() : nullptr;
         E.assign(nc * static_cast<size_t>(Tup), 0.f);
         if (Tup > 0 && !gpu_series(*g, nc, in, E.data(), err)) return false;
-        if (std::fwrite(E.data(), sizeof(float), E.size(), sf.get()) != E.size()) { err = "write failed: " + opt.seriesPath; return false; }
+        if (!writeRows(sf.get(), sf0, sfAt, E.data(), sizeof(float) * static_cast<size_t>(Tup), i0, nc)) { err = "write failed: " + opt.seriesPath; return false; }
       }
     }
     const GpuStats st1 = gpu_stats(*g);

@@ -36,6 +36,7 @@ struct Gpu {
   Slot* dSlots = nullptr; size_t slotsCap = 0;      // CUDA: the Slot per slot word (gpu_set_slots)
   Params* dParams = nullptr;
   float3 *dP = nullptr, *dN = nullptr, *dD = nullptr;
+  unsigned* dId = nullptr;                  // the sensors' own indices where gpu_set_scene got them (sorted, for gpu_bounce), else null
   size_t nSensors = 0, nDir = 0, nWords = 0;
   size_t i0 = 0;                            // first sensor of the last gpu_trace chunk
   bool bytes = false;                       // the last gpu_trace wrote transmittance bytes (any-hit on), not bits
@@ -393,7 +394,7 @@ void gpu_destroy(Gpu* g) {
 #if DAYLIGHT_OPTIX
   destroy_optix(*g);
 #endif
-  for (void* p : {g->dGas, g->dSbt, (void*)g->dSlots, (void*)g->dParams, (void*)g->dP, (void*)g->dN, (void*)g->dD, g->dVis, g->dDc, g->dScratch, g->dOut, g->dView, g->dLabel}) cudaFree(p);
+  for (void* p : {g->dGas, g->dSbt, (void*)g->dSlots, (void*)g->dParams, (void*)g->dP, (void*)g->dN, (void*)g->dD, (void*)g->dId, g->dVis, g->dDc, g->dScratch, g->dOut, g->dView, g->dLabel}) cudaFree(p);
   for (cudaEvent_t e : g->ev) if (e) cudaEventDestroy(e);
   delete g;
 }
@@ -432,7 +433,7 @@ size_t gpu_build_bytes(Gpu& g, size_t nVerts, size_t nTris, bool slotted, std::s
 }
 
 // Frees the per-run device buffers: the chunk buffers (visibility, reflected-light rows, reduce scratch and outputs, views'
-// classes and distances) and, with sensors, the sensor points and normals and views' labels. They grow back on the next run.
+// classes and distances) and, with sensors, the sensor points, normals and ids and views' labels. They grow back on the next run.
 void gpu_trim(Gpu& g, bool sensors) {
   cudaFree(g.dVis); g.dVis = nullptr; g.visCap = 0;
   cudaFree(g.dDc); g.dDc = nullptr; g.dcCap = 0;
@@ -440,8 +441,8 @@ void gpu_trim(Gpu& g, bool sensors) {
   cudaFree(g.dOut); g.dOut = nullptr; g.outCap = 0;
   cudaFree(g.dView); g.dView = nullptr; g.viewCap = 0; g.viewN = 0;
   if (sensors) {
-    cudaFree(g.dP); cudaFree(g.dN); cudaFree(g.dLabel);
-    g.dP = g.dN = nullptr; g.dLabel = nullptr;
+    cudaFree(g.dP); cudaFree(g.dN); cudaFree(g.dId); cudaFree(g.dLabel);
+    g.dP = g.dN = nullptr; g.dId = nullptr; g.dLabel = nullptr;
     g.nSensors = 0;
   }
 }
@@ -587,9 +588,11 @@ void gpu_attach(Gpu& g, GasSlot s) {
 void gpu_free(GasSlot& s) { cudaFree(s.dGas); s = GasSlot{}; }
 size_t gpu_free_bytes() { size_t f = 0, t = 0; return cudaMemGetInfo(&f, &t) == cudaSuccess ? f : 0; }
 
-bool gpu_set_scene(Gpu& g, const Sensors& s, const std::vector<float3>& dirs, std::string& err) {
+bool gpu_set_scene(Gpu& g, const Sensors& s, const std::vector<float3>& dirs, std::string& err, const std::vector<uint32_t>& ids) {
   g.nSensors = s.p.size(); g.nDir = dirs.size(); g.nWords = (g.nDir + 31) / 32;
-  return upload((void**)&g.dP, s.p.data(), s.p.size() * sizeof(float3), err) &&
+  cudaFree(g.dId); g.dId = nullptr;   // none given: gpu_bounce seeds sensor i as sensor i
+  return (ids.empty() || upload((void**)&g.dId, ids.data(), ids.size() * sizeof(uint32_t), err)) &&
+         upload((void**)&g.dP, s.p.data(), s.p.size() * sizeof(float3), err) &&
          upload((void**)&g.dN, s.n.data(), s.n.size() * sizeof(float3), err) &&
          upload((void**)&g.dD, dirs.data(), dirs.size() * sizeof(float3), err);
 }
@@ -640,7 +643,7 @@ bool gpu_bounce(Gpu& g, size_t i0, size_t nc, unsigned rayFlags, const Bounce& b
   // closest hits, varying with the scene and N, so n starts at 2^13 / nc samples, 1 to 64 (a thread's run in turn, at
   // most 64 per sensor), and m at 2^14 sensors; a launch aims at 100 ms. While n is 1, m grows to the whole chunk
   // (the usual case after the first round: one launch per round from then on) or shrinks, to 2^13 at least; then n
-  // grows, at most doubling. One sample of a whole chunk (~450k sensors at sky density 1) took 0.09 s on OptiX in
+  // grows, at most doubling. One sample of ~450k sensors (a whole chunk then; 2^18 now) took 0.09 s on OptiX in
   // --bench's box pile, the slowest scene measured, but seconds on the CUDA backend with the GPU throttled to 300 MHz.
   // Rows do not depend on how sensors or samples are launched (see the raygen).
   // ponytail: one thread per sensor keeps the row sums ordered without atomics, so small chunks (sky density 4: 29k
@@ -659,6 +662,7 @@ bool gpu_bounce(Gpu& g, size_t i0, size_t nc, unsigned rayFlags, const Bounce& b
     for (size_t a = 0; a < nc; a += m) {
       if (b.cancel && b.cancel->load()) { err = "cancelled"; return false; }
       p.P = g.dP + i0 + a; p.N = g.dN + i0 + a; p.i0 = unsigned(i0 + a); p.dc = static_cast<float*>(g.dDc) + a;
+      p.id = g.dId ? g.dId + i0 + a : nullptr;
       float t = 0;
       if (!trace_launch(g, kBounce, p, std::min(m, nc - a), 1, t, err)) return false;
       g.stats.bounceMs += t; g.stats.bounceLaunches++;

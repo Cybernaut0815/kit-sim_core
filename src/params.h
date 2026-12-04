@@ -45,7 +45,8 @@ struct Params {
   unsigned char* bytes;   // __raygen__bytes (any-hit on): transmittance bytes[d*nc + i], 255 = 1
   // __raygen__bounce (reflected light): rows dc[b*nc + i] of the chunk, steps [s0, s1) of the M samples per sensor
   float* dc;              // bin b = 0 ground (below the horizon), 1..nBins-1 the Reinhart patches of mf (gendaymtx order)
-  unsigned i0;            // global index of the chunk's first sensor (seeds its samples)
+  unsigned i0;            // place of the launch's first sensor in the device arrays: seeds its samples (the reflected
+                          // light's where id is null) and, there, picks its warps' sample offsets (rt_cuda.cuh)
   unsigned s0, s1, M;
   unsigned bounces;       // diffuse reflections a path may have
   unsigned mf, nBins;
@@ -67,6 +68,7 @@ struct Params {
   unsigned nS, back;      // sides per element; the one side is the back (seeds)
   unsigned vground;       // the virtual ground plane at z = groundZ (recentred) ends downward rays
   float groundZ;
+  const unsigned* id;     // __raygen__bounce: the launch's sensors' own indices where they were sorted (seeds); null: i0 + i
   const Slot* slots;      // CUDA backend: the Slot per slot word (OptiX reads its hit records instead); last, in both TUs
 };
 

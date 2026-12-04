@@ -140,7 +140,7 @@ bool gpu_build(Gpu& g, const Tris& t, const std::vector<Slot>& slots, std::strin
 // Device bytes gpu_build of nTris triangles over nVerts vertices peaks at (OptiX's estimate from the counts alone);
 // SIZE_MAX with err when OptiX cannot say.
 size_t gpu_build_bytes(Gpu& g, size_t nVerts, size_t nTris, bool slotted, std::string& err);
-// Frees the per-run device buffers (chunk buffers; with sensors, the sensor points and normals) before a big allocation.
+// Frees the per-run device buffers (chunk buffers; with sensors, the sensor points, normals and ids) before a big allocation.
 void gpu_trim(Gpu& g, bool sensors);
 bool gpu_set_slots(Gpu& g, const std::vector<Slot>& slots, std::string& err);   // hit records (every run; same count as the build)
 // A built acceleration structure moved out of the Gpu, kept in VRAM for a later run of the same scene.
@@ -149,7 +149,9 @@ GasSlot gpu_detach(Gpu& g);              // the current GAS moves out; the Gpu t
 void gpu_attach(Gpu& g, GasSlot s);      // frees the current GAS and installs s
 void gpu_free(GasSlot& s);
 size_t gpu_free_bytes();                 // free device memory (cudaMemGetInfo), 0 on error
-bool gpu_set_scene(Gpu& g, const Sensors& s, const std::vector<float3>& dirs, std::string& err);   // resident sensors + directions
+// Resident sensors + directions. ids: the sensors' own indices where the caller reordered them and gpu_bounce follows
+// (they seed the reflected light's samples; nothing else reads them); empty: gpu_bounce takes sensor i as sensor i.
+bool gpu_set_scene(Gpu& g, const Sensors& s, const std::vector<float3>& dirs, std::string& err, const std::vector<uint32_t>& ids = {});
 // Trace sensors [i0, i0+nc) against all directions; bits stay on device, word-major bits[w*nc + i]. Ray flags with
 // any-hit on (gpu_ray_flags(.., true)): transmittance bytes[d*nc + i] instead (x255, 255 = 1), which reduce / series
 // then weight by. Adaptive TDR-safe sub-launches inside (first 4096 sensors timed, then scaled to ~150 ms per launch;
@@ -269,7 +271,8 @@ bool scene_acquire(const std::vector<SimulationMeshView>& meshes, const std::fun
                    Result& out, const char*& stage, std::string& err);
 // Room on the GPU beside the scene for a run of nSens sensors (points and normals) traced in chunks of chunkBytes /
 // perSensor sensors (perSensor: the largest per-chunk buffer's bytes per sensor, chunkBytes caps each), chunkSensor
-// device bytes per sensor of a chunk, fixedBytes more per run (views' labels). The last run's buffers go (gpu_trim), then
+// device bytes per sensor of a chunk, fixedBytes more per run (views' labels; daylight's sorted sensors' indices with
+// reflected light). The last run's buffers go (gpu_trim), then
 // parked scenes beyond residentScenes or in the way, then chunkBytes halves down to 32 MiB (no number depends on the
 // chunking); else "out of memory: ...".
 bool run_admission(Gpu& g, size_t nSens, size_t perSensor, size_t chunkSensor, size_t fixedBytes, int residentScenes, size_t& chunkBytes,

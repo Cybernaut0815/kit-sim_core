@@ -12,7 +12,7 @@ rays.npy.depth.npy; `check` must reproduce every file byte for byte.
 Cases: the fixture scenes (fixtures.py runs first when its output is missing; usd_xform is converted by the Python
 binding as in compare.py layer 6) in physical mode with all six quantities and in ladybug mode with what it accepts
 (flags as compare.py uses them), a default run, a --from/--to range with --hours, a --time instant, the flag variants,
-a plain .dmesh input and a generated 1.28M-triangle heightfield (hills) that spans 3 GPU chunks, annual and with
+a plain .dmesh input and a generated 1.28M-triangle heightfield (hills) that spans 5 GPU chunks, annual and with
 --bounces 1. VARIANTS must give the bytes of their base case; one runs when `daylight --help` lists the
 flags it needs, else it is reported as skipped. The slot-block .dmesh (header word 1, uint16 face % 3 after the
 indices) needs no flag: older readers ignore the word and the trailing bytes. VIEWS_CASES run views on the fixtures with
@@ -57,8 +57,8 @@ def ladybug(scene):
 
 
 # name -> (scene, mesh format obj | usd | dmesh | slots | hills, flags)
-# hills_*: 1.28M sensors span 3 GPU chunks at the 256 MiB cap (annual: 148 visibility words = 592 B per sensor; bounces:
-# 146 bins x 4 B = 584 B); every other case fits one chunk (<= 480 sensors)
+# hills_*: 1.28M sensors span 5 GPU chunks of 2^18, whole sensor blocks under the 256 MiB cap (annual: 148 visibility
+# words = 592 B per sensor; bounces: 146 bins x 4 B = 584 B); every other case fits one chunk (<= 480 sensors)
 CASES = {**{f'{s}_phys': (s, f, PHYS + (DUMPS if s == 'box' else [])) for s, f in SCENES.items()},
          **{f'{s}_lb': (s, f, ladybug(s) + (DUMPS if s == 'walls' else [])) for s, f in SCENES.items()},
          'box_default': ('box', 'obj', EPW),

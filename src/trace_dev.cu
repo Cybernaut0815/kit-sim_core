@@ -341,7 +341,7 @@ static __forceinline__ __device__ unsigned sky_bin(float3 d) {
 // ponytail: rows sum in float; a bin fed by all of M = 65536 paths rounds by ~5e-4 (a few hundred paths per bin, the
 // usual case, by ~1e-6); double rows (2x the chunk memory) if single-bin sensors need better
 RAYGEN(bounce) {
-  const unsigned i = li.x, gi = params.i0 + i;
+  const unsigned i = li.x, gi = params.id ? params.id[i] : params.i0 + i;   // the sensor's own index (run.cpp sorts them)
   const float3 n = params.N[i], o0 = offset_ray(params.P[i], n);
   const uint3 rot = pcg3d(gi, ~0u, ~0u);
   const float r0 = u01(rot.x), r1 = u01(rot.y), weight = 3.14159265f / float(params.M);

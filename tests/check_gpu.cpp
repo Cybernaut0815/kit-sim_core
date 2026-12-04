@@ -1096,6 +1096,106 @@ int check_gpu(const char* testsDir) {
       std::printf("run: ground halves 0.3 / 0.1 and 0.1 / 0.3: %.4f, %.4f x all 0.2 (expected %.4f, %.4f)\n", h1.values[0] / mesh.values[0],
                   h2.values[0] / mesh.values[0], x1, x2);
     }
+    // sorted sensors and the chunking: 256 faces across the halves' border, both sides, under a lid over the middle,
+    // given in no order (run() sorts them, whatever the chunks are). Every row is its sensor's: the lid takes sun
+    // hours and open directions from the middle faces' upper sides, and a series row adds up to its value. Values,
+    // series and bit dump of one sensor per chunk, and of chunks that end inside the sorted block, equal the one
+    // chunk's byte for byte (reflected light off two rho: sums that feel their order)
+    {
+      SimulationMesh grid; grid.name = "grid";
+      uint32_t sd = 7;
+      std::vector<int> cell(256);
+      for (int k = 0; k < 256; ++k) cell[size_t(k)] = k;
+      for (size_t k = 255; k > 0; --k) { sd = sd * 1664525u + 1013904223u; std::swap(cell[k], cell[(sd >> 8) % (k + 1)]); }
+      for (int c : cell) {   // the front looks down
+        const double x = -4 + 0.5 * (c % 16), y = -4 + 0.5 * (c / 16);
+        const int b = int(grid.numPoints());
+        grid.points.insert(grid.points.end(), {x, y, 1, x + 0.4, y, 1, x + 0.4, y + 0.4, 1, x, y + 0.4, 1});
+        grid.counts.push_back(4); grid.indices.insert(grid.indices.end(), {b + 3, b + 2, b + 1, b});
+      }
+      const std::vector<SimulationMesh> gs{grid, halves[1], halves[2], squares("lid", false, 3, 2, {0})};
+      Options og = hk;
+      og.sceneKey.clear(); og.optics = {{"east", -1, 0.3, 0, false}, {"west", -1, 0.1, 0, false}};
+      og.sides = Sides::Both; og.bounceSamples = 64; og.t1 = og.t0 + 48;
+      std::string heads[3];
+      std::vector<uint8_t> datas[6];
+      Result rs[3];
+      const size_t chunk[3] = {og.chunkBytes, 64, 100 * 1024};
+      for (int k = 0; k < 3; ++k) {
+        og.chunkBytes = chunk[k];
+        og.seriesPath = std::string(testsDir) + "/_check_gpu_series.npy"; og.dumpBitsPath = std::string(testsDir) + "/_check_gpu_tmp.npy";
+        rs[k] = go(gs, og);
+        CHECK(npy(og.seriesPath, heads[k], datas[2 * k]) && npy(og.dumpBitsPath, head, datas[2 * k + 1]));
+        heads[k] += head;
+        std::remove(og.seriesPath.c_str()); std::remove((og.seriesPath + ".hoys.txt").c_str()); std::remove(og.dumpBitsPath.c_str());
+      }
+      // sensor 2 e + side of element e (at cell[e]; side 1 looks up); columns radiation, direct, sun hours x the sides
+      const std::vector<double>& v = rs[0].values;
+      const std::vector<uint8_t>& ser = datas[0], & dump = datas[1];
+      const size_t tup = ser.size() / (512 * 4), nw = dump.size() / (512 * 4);
+      CHECK(v.size() == 6 * 256 && tup > 0 && ser.size() == 512 * 4 * tup && nw > 0 && dump.size() == 512 * 4 * nw);
+      if (v.size() == 6 * 256 && tup > 0 && ser.size() == 512 * 4 * tup && nw > 0 && dump.size() == 512 * 4 * nw) {
+        double hoursIn = 0, hoursOut = 1e30, worst = 0;
+        size_t openIn = 0, openOut = SIZE_MAX, openDown = 0;
+        for (size_t e = 0; e < 256; ++e) {
+          const int cx = cell[e] % 16, cy = cell[e] / 16;
+          const bool shaded = cx >= 6 && cx <= 9 && cy >= 6 && cy <= 9, rim = cx == 0 || cx == 15 || cy == 0 || cy == 15;
+          for (size_t side = 0; side < 2; ++side) {
+            size_t open = 0;
+            for (size_t w = 0; w < nw; ++w) { uint32_t x; std::memcpy(&x, &dump[4 * ((2 * e + side) * nw + w)], 4); open += popc(x); }
+            double kwh = 0;
+            for (size_t j = 0; j < tup; ++j) { float x; std::memcpy(&x, &ser[4 * ((2 * e + side) * tup + j)], 4); kwh += x / 1000.0; }
+            worst = std::max(worst, std::fabs(kwh - v[e * 6 + side]) / std::max(v[e * 6 + side], 1e-9));
+            if (side == 0) { openDown += open; continue; }
+            if (shaded) { hoursIn = std::max(hoursIn, v[e * 6 + 5]); openIn = std::max(openIn, open); }
+            if (rim) { hoursOut = std::min(hoursOut, v[e * 6 + 5]); openOut = std::min(openOut, open); }
+          }
+        }
+        std::printf("run: 256 sorted faces under a lid: sun hours at most %.1f under it, at least %.1f at the rim; open directions %zu / %zu; "
+                    "series rows within %.1e of their values\n", hoursIn, hoursOut, openIn, openOut, worst);
+        CHECK(v[0] > 0 && worst <= 1e-5 && openDown == 0 && hoursIn < hoursOut && openIn < openOut);
+      }
+      for (int k = 1; k < 3; ++k)
+        CHECK(rs[k].values == rs[0].values && heads[k] == heads[0] && datas[2 * k] == datas[0] && datas[2 * k + 1] == datas[1]);
+      // the first of the two days alone: its suns' bits and its series columns are those of the two days' run (the CUDA
+      // backend traces two days' suns in another order than one day's, and gives them back in the steps')
+      og.chunkBytes = chunk[0]; og.t1 = og.t0 + 24;
+      og.seriesPath = std::string(testsDir) + "/_check_gpu_series.npy"; og.dumpBitsPath = std::string(testsDir) + "/_check_gpu_tmp.npy";
+      const Result day = go(gs, og);
+      std::vector<uint8_t> ser1, dump1;
+      CHECK(npy(og.seriesPath, head, ser1) && npy(og.dumpBitsPath, head, dump1) && day.nSun > 0 && day.nSun < rs[0].nSun && day.nSky == rs[0].nSky);
+      const size_t tup1 = ser1.size() / (512 * 4), nw1 = dump1.size() / (512 * 4), tup2 = datas[0].size() / (512 * 4), nw2 = datas[1].size() / (512 * 4);
+      size_t bitsOff = 0;
+      double colsOff = 0;
+      if (tup1 > 0 && tup1 < tup2 && nw1 > 0 && nw1 <= nw2 && 2 * day.nSky + day.nSun <= 32 * nw1)
+        for (size_t rowK = 0; rowK < 512; ++rowK) {
+          for (size_t d = 0; d < 2 * day.nSky + day.nSun; ++d) {
+            uint32_t a, b;
+            std::memcpy(&a, &dump1[4 * (rowK * nw1 + d / 32)], 4); std::memcpy(&b, &datas[1][4 * (rowK * nw2 + d / 32)], 4);
+            bitsOff += ((a ^ b) >> (d % 32)) & 1u;
+          }
+          for (size_t j = 0; j < tup1; ++j) {
+            float a, b;
+            std::memcpy(&a, &ser1[4 * (rowK * tup1 + j)], 4); std::memcpy(&b, &datas[0][4 * (rowK * tup2 + j)], 4);
+            colsOff = std::max(colsOff, double(std::fabs(a - b)) / std::max(double(std::fabs(a)), 1e-9));
+          }
+        }
+      else ++failures;
+      CHECK(bitsOff == 0 && colsOff <= 1e-5);
+      std::remove(og.seriesPath.c_str()); std::remove((og.seriesPath + ".hoys.txt").c_str()); std::remove(og.dumpBitsPath.c_str());
+      // rows that go to their places need a file on disk: with chunks that end inside the sorted block a device is
+      // refused (which also says that the block was sorted); a chunk of whole blocks writes through
+      og.seriesPath.clear();
+#ifdef _WIN32
+      og.dumpBitsPath = "NUL";
+#else
+      og.dumpBitsPath = "/dev/null";
+#endif
+      Result nul; std::string enul;
+      const bool through = run(gs, &cs, og, nul, enul);
+      og.chunkBytes = chunk[1];
+      CHECK(through && !run(gs, &cs, og, nul, enul) && enul.find("a file on disk") != std::string::npos);
+    }
     // glass is opaque with --transmission off but still mirrors R(cos): a face looking up under a 2 km pane gets <R> x
     // what the virtual ground gives it looking down (64 samples per patch: its hemisphere sums to pi). The pane is the only
     // slot in the GAS, so its one hit record must carry the glass

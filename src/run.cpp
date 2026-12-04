@@ -125,7 +125,7 @@ bool scene_acquire(const std::vector<SimulationMeshView>& meshes, const std::fun
   // a scene too big for the free GPU memory fails here, at once and with its numbers, not in a cudaMalloc later
   stage = "making room on the GPU";
   gpu_trim(*g, true);
-  const size_t need = gpu_build_bytes(*g, nPts, nTri, slotted, err) + kVramMargin;
+  const size_t need = gpu_build_bytes(*g, nPts, nTri, slotted, bvh_splits(slots), err) + kVramMargin;
   if (need < kVramMargin) return false;   // SIZE_MAX + margin wrapped: OptiX could not estimate (err says why)
   while (!R.parked.empty() && gpu_free_bytes() < need) { gpu_free(R.parked.back().gas); R.parked.pop_back(); }
   if (const size_t free = gpu_free_bytes(); free < need) {

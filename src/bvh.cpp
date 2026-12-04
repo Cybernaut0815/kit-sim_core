@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Commons-Clause-1.0
 // The CUDA backend's scene (bvh.h) on the host: tinybvh's SAH builder (Bonsai over its AVX2 binned builder, threaded)
 // over the triangles, then the tree laid out depth-first as BVH2 nodes with both child boxes inline, the triangles in
-// leaf order. No spatial splits (tinybvh's default): every triangle sits in one leaf, so a ray meets it once (with
-// splits the rays visited a quarter more nodes in a box soup, a city and 12 M triangles: rt_cuda.cuh).
+// leaf order. Triangles far smaller than their box are split before the build, where no slot transmits (bvh_build).
+// No spatial splits while building (tinybvh's default; with them the rays visited a quarter more nodes in a box soup,
+// a city and 12 M triangles: rt_cuda.cuh).
 // ponytail: the build runs on the CPU (12 M triangles: tinybvh 1.2-1.8 s, the layout 0.6-0.9 s, the triangles 0.4 s on
 // all cores; ~100 B of host RAM per triangle); the nodes written straight into the blob, or a GPU builder (H-PLOC), if
 // build times dominate
@@ -24,6 +25,7 @@
 #include "bvh.h"
 #include "internal.h"
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <new>
 #include <stdexcept>
@@ -35,7 +37,18 @@
 
 namespace daylight {
 
-size_t bvh_bytes(size_t nTris) { return nTris ? kBvhHeadBytes + nTris * size_t(kBvhNodeBytes + kBvhTriBytes) : 0; }
+// The presplit's budget: references over the triangles (tinybvh's default). A bridge's stay cables and deck strips
+// (0.2 % of its triangles held half of all box area) took 15 % more references.
+constexpr float kBvhSplit = 0.3f;
+
+bool bvh_splits(const std::vector<Slot>& slots) {
+  return std::none_of(slots.begin(), slots.end(), [](const Slot& s) { return s.tau > 0.f; });
+}
+
+size_t bvh_bytes(size_t nTris, bool split) {   // a node and a triangle per reference
+  const size_t refs = nTris + (split ? size_t(double(nTris) * kBvhSplit) + 1 : 0);
+  return nTris ? kBvhHeadBytes + refs * size_t(kBvhNodeBytes + kBvhTriBytes) : 0;
+}
 
 // tinybvh ends the process on a fatal error unless its handler throws: out of memory becomes std::bad_alloc (run() and
 // views::run() report "out of memory: host memory ran out ..."), anything else an exception with its text.
@@ -72,57 +85,80 @@ bool bvh_build(const Tris& t, const std::vector<Slot>& slots, bool slotted, std:
   std::vector<tinybvh::bvhvec4> v(t.v.size());
   for (size_t k = 0; k < v.size(); ++k) v[k] = tinybvh::bvhvec4(t.v[k].x, t.v[k].y, t.v[k].z, 0.f);
   BVH_STATS(lap();)
-  tinybvh::BVH bvh;
-  bvh.Build(tinybvh::bvhvec4slice(v.data(), uint32_t(v.size())), reinterpret_cast<const uint32_t*>(t.i.data()), uint32_t(N));
-  if (bvh.idxCount != N) { err = "gpu_build: the BVH split triangles"; return false; }
-  BVH_STATS(lap();)
-
-  // Depth-first: node 0 = the root, a child node gets the next index when its parent is laid out.
+  // A long thin triangle across the axes (a stay cable's, a deck strip's) has a box thousands of times its size: every
+  // ray through that box walks down to it. tinybvh's presplit (Karras & Aila 2013, section 5) cuts such triangles'
+  // boxes into pieces first, the budget going by box area less triangle area: the triangle is then referenced from
+  // several leaves, whole (rays test the triangle itself, as given). A bridge with its sensors on it: 69 -> 19 triangle
+  // tests a ray, the trace 1.7 x as fast, the same bits; a box soup, a city, a sphere, a room: no or 2 % more
+  // references. A ray can meet a split triangle in two leaves, at the same t: nothing to a first or a closest hit, but
+  // a translucent crossing would count twice, so a scene with a slot that transmits is built unsplit. So is one whose
+  // split tree is too deep for the stack.
   using Node = tinybvh::BVH::BVHNode;
-  const Node* bn = bvh.bvhNode;
+  tinybvh::BVH bvh;
+  bvh.settings.presplitFactor = kBvhSplit;
+  const Node* bn = nullptr;
   std::vector<float4> nodes;
-  if (!bn[0].isLeaf()) {
-    struct Item { uint32_t src, dst, depth; };
-    std::vector<Item> todo{{0, 0, 1}};
-    nodes.resize(4);
-    while (!todo.empty()) {
-      const Item it = todo.back();
-      todo.pop_back();
-      if (it.depth > kBvhDepth) { err = "gpu_build: the BVH is deeper than " + std::to_string(kBvhDepth) + " levels"; return false; }
-      BVH_STATS(depthMax = std::max(depthMax, it.depth);)
-      uint32_t ref[2], cnt[2];
-      for (int c = 0; c < 2; ++c) {
-        const uint32_t ci = bn[it.src].leftFirst + uint32_t(c);
-        const Node& ch = bn[ci];
-        if (ch.isLeaf()) { ref[c] = ch.leftFirst; cnt[c] = ch.triCount; }
-        else {
-          ref[c] = uint32_t(nodes.size() / 4); cnt[c] = 0;
-          nodes.resize(nodes.size() + 4);
-          todo.push_back({ci, ref[c], it.depth + 1});
+  size_t R = N;   // references: the triangles, and the pieces of the split ones
+  float wide = 0.f;
+  for (bool split = bvh_splits(slots);; split = false) {
+    bvh.settings.usePresplitting = split;
+    bvh.Build(tinybvh::bvhvec4slice(v.data(), uint32_t(v.size())), reinterpret_cast<const uint32_t*>(t.i.data()), uint32_t(N));
+    R = bvh.idxCount;
+    BVH_STATS(laps = 1; lap(); depthMax = 0;)
+    bn = bvh.bvhNode;
+    // The pieces' boxes come from clipped corners, rounded: with any split every box grows by 2^-20 of the scene's
+    // largest coordinate (the rounding is 2^-23 of it), so a ray that meets a triangle still enters a leaf it is in.
+    const float reach = std::max({std::fabs(bn[0].aabbMin.x), std::fabs(bn[0].aabbMin.y), std::fabs(bn[0].aabbMin.z),
+                                std::fabs(bn[0].aabbMax.x), std::fabs(bn[0].aabbMax.y), std::fabs(bn[0].aabbMax.z)});
+    wide = R > N ? reach * 9.5367432e-7f : 0.f;
+    nodes.clear();
+    bool deep = false;
+    if (!bn[0].isLeaf()) {
+      // Depth-first: node 0 = the root, a child node gets the next index when its parent is laid out.
+      struct Item { uint32_t src, dst, depth; };
+      std::vector<Item> todo{{0, 0, 1}};
+      nodes.resize(4);
+      while (!todo.empty()) {
+        const Item it = todo.back();
+        todo.pop_back();
+        if (it.depth > kBvhDepth) { deep = true; break; }
+        BVH_STATS(depthMax = std::max(depthMax, it.depth);)
+        uint32_t ref[2], cnt[2];
+        for (int c = 0; c < 2; ++c) {
+          const uint32_t ci = bn[it.src].leftFirst + uint32_t(c);
+          const Node& ch = bn[ci];
+          if (ch.isLeaf()) { ref[c] = ch.leftFirst; cnt[c] = ch.triCount; }
+          else {
+            ref[c] = uint32_t(nodes.size() / 4); cnt[c] = 0;
+            nodes.resize(nodes.size() + 4);
+            todo.push_back({ci, ref[c], it.depth + 1});
+          }
         }
+        const Node& l = bn[bn[it.src].leftFirst];
+        const Node& r = bn[bn[it.src].leftFirst + 1];
+        float4* o = &nodes[4 * size_t(it.dst)];
+        o[0] = make_float4(l.aabbMin.x - wide, l.aabbMin.y - wide, l.aabbMin.z - wide, bits(ref[0]));
+        o[1] = make_float4(l.aabbMax.x + wide, l.aabbMax.y + wide, l.aabbMax.z + wide, bits(ref[1]));
+        o[2] = make_float4(r.aabbMin.x - wide, r.aabbMin.y - wide, r.aabbMin.z - wide, bits(cnt[0]));
+        o[3] = make_float4(r.aabbMax.x + wide, r.aabbMax.y + wide, r.aabbMax.z + wide, bits(cnt[1]));
       }
-      const Node& l = bn[bn[it.src].leftFirst];
-      const Node& r = bn[bn[it.src].leftFirst + 1];
-      float4* o = &nodes[4 * size_t(it.dst)];
-      o[0] = make_float4(l.aabbMin.x, l.aabbMin.y, l.aabbMin.z, bits(ref[0]));
-      o[1] = make_float4(l.aabbMax.x, l.aabbMax.y, l.aabbMax.z, bits(ref[1]));
-      o[2] = make_float4(r.aabbMin.x, r.aabbMin.y, r.aabbMin.z, bits(cnt[0]));
-      o[3] = make_float4(r.aabbMax.x, r.aabbMax.y, r.aabbMax.z, bits(cnt[1]));
     }
+    if (!deep) break;
+    if (!split) { err = "gpu_build: the BVH is deeper than " + std::to_string(kBvhDepth) + " levels"; return false; }
   }
 
   BVH_STATS(lap();)
   const size_t nNodes = nodes.size() / 4;
   if (kBvhHeadBytes + nNodes * kBvhNodeBytes > UINT32_MAX) { err = "gpu_build: the BVH's nodes take more than 4 GiB"; return false; }   // BvhHead's offsets
   const size_t head = kBvhHeadBytes / sizeof(float4);
-  blob.resize(head + nodes.size() + 3 * N);
-  BvhHead h{uint32_t(nNodes), uint32_t(N), kBvhHeadBytes, uint32_t(kBvhHeadBytes + nNodes * kBvhNodeBytes)};
+  blob.resize(head + nodes.size() + 3 * R);
+  BvhHead h{uint32_t(nNodes), uint32_t(nNodes ? R : bn[0].triCount), kBvhHeadBytes, uint32_t(kBvhHeadBytes + nNodes * kBvhNodeBytes)};
   std::memcpy(&blob[0], &h, sizeof h);
   std::copy(nodes.begin(), nodes.end(), blob.begin() + head);
   float4* tri = blob.data() + head + nodes.size();
   const size_t B = size_t(1) << 16;   // triangles per task: the fill reads vertices all over the scene, a core each
-  par_for((N + B - 1) / B, [&](size_t task) {
-    for (size_t k = task * B, end = std::min(N, k + B); k < end; ++k) {   // leaf order = tinybvh's primIdx order
+  par_for((R + B - 1) / B, [&](size_t task) {
+    for (size_t k = task * B, end = std::min(R, k + B); k < end; ++k) {   // leaf order = tinybvh's primIdx order
       const uint32_t prim = bvh.primIdx[k];
       const uint3 ix = t.i[prim];
       uint32_t word = 0;
@@ -137,7 +173,7 @@ bool bvh_build(const Tris& t, const std::vector<Slot>& slots, bool slotted, std:
   {   // leaves by size (1, 2, 3, 4, more), and outside = child boxes not inside their parent's box, bit for bit
     lap();
     size_t leaves = nNodes ? 0 : 1, hist[5] = {}, outside = 0;
-    uint32_t leafMax = nNodes ? 0 : uint32_t(N);
+    uint32_t leafMax = nNodes ? 0 : uint32_t(R);
     const auto u = [](float f) { uint32_t x; std::memcpy(&x, &f, 4); return x; };
     for (size_t i = 0; i < nNodes; ++i) {
       const float4* o = &nodes[4 * i];

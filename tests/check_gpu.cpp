@@ -4,6 +4,7 @@
 // sensors in the plane of km-sized triangles, the reflected-light pass against closed forms (bins, events, chunks), and
 // run() end to end with optics (slots, thin solids, culling, residency, the dump), bounces, own planes and
 // --no-occlude. Self-skips without a CUDA device.
+#include "bvh.h"
 #include "glass.h"
 #include "internal.h"
 #include <algorithm>
@@ -119,6 +120,10 @@ static void check_backends() {
     quad(t, f3(x, y + d, z), f3(x, y + d, z + h), f3(x + w, y + d, z + h), f3(x + w, y + d, z), sl);
     if (k < 300) { s.p.push_back(f3(x + w + 0.01, y + d / 2, z + h / 2)); s.n.push_back(f3(1, 0, 0)); }   // on the +x wall
   }
+  for (int k = 0; k < 40; ++k) {   // stay cables over the boxes: long thin triangles across the axes
+    const double x = 7.3 * k, y = 300 - 7.1 * k;
+    quad(t, f3(x, y, 35), f3(x + 0.06, y, 35), f3(x + 150.06, y + 90, 80), f3(x + 150, y + 90, 80));
+  }
   for (int i = 0; i < 48; ++i)
     for (int j = 0; j < 48; ++j) { s.p.push_back(f3(6.17 * i + 0.3, 6.17 * j + 0.2, 0)); s.n.push_back(f3(0, 0, 1)); }   // in the ground
   std::vector<float3> D;
@@ -141,29 +146,42 @@ static void check_backends() {
   for (int r = 0; r < 18; ++r) { rowSin.push_back(float(std::sin((80 - 10 * r) * kPi / 180))); rowSin.push_back(float(std::sin((90 - 10 * r) * kPi / 180))); }
   ViewLaunch v;
   v.nAz = 36; v.nEl = 18; v.az0 = 0; v.dAz = 10; v.rowSin = rowSin.data(); v.world = true; v.cull = true; v.jitter = false; v.vground = false;
-  for (Gpu* g : {a, b}) {
-    const bool A = g == a;
-    size_t launch = 0;
-    CHECK(gpu_build(*g, t, slots, err) && gpu_set_slots(*g, slots, err) && gpu_set_scene(*g, s, D, err));
-    CHECK(gpu_trace(*g, 0, n, gpu_ray_flags(false, false), err) && gpu_download_bits(*g, n, A ? bitsA : bitsB, err));
-    CHECK(gpu_trace(*g, 0, n, gpu_ray_flags(false, true), err) && gpu_download_bytes(*g, n, A ? bytesA : bytesB, err));
-    CHECK(gpu_set_labels(*g, label, err) && gpu_view(*g, 0, n, gpu_bounce_flags(false), v, launch, err) &&
-          gpu_download_view(*g, n, A ? clsA : clsB, A ? distA : distB, err));
+  // Twice: a slot transmitting (the CUDA scene built as given), then none (bvh.cpp splits the cables' triangles: more
+  // references than triangles, and the rays still end where OptiX's do).
+  for (int pass = 0; pass < 2; ++pass) {
+    if (pass) {
+      slots[1].tau = 0;
+      std::vector<float4> blob;
+      BvhHead hd{};
+      CHECK(bvh_build(t, slots, false, blob, err) && !blob.empty());
+      if (!blob.empty()) std::memcpy(&hd, blob.data(), sizeof hd);
+      std::printf("info: backends: split triangles, %u references of %zu triangles\n", hd.nTris, t.i.size());
+      CHECK(hd.nTris > t.i.size());
+    }
+    for (Gpu* g : {a, b}) {
+      const bool A = g == a;
+      size_t launch = 0;
+      CHECK(gpu_build(*g, t, slots, err) && gpu_set_slots(*g, slots, err) && gpu_set_scene(*g, s, D, err));
+      CHECK(gpu_trace(*g, 0, n, gpu_ray_flags(false, false), err) && gpu_download_bits(*g, n, A ? bitsA : bitsB, err));
+      CHECK(gpu_trace(*g, 0, n, gpu_ray_flags(false, true), err) && gpu_download_bytes(*g, n, A ? bytesA : bytesB, err));
+      CHECK(gpu_set_labels(*g, label, err) && gpu_view(*g, 0, n, gpu_bounce_flags(false), v, launch, err) &&
+            gpu_download_view(*g, n, A ? clsA : clsB, A ? distA : distB, err));
+    }
+    size_t bitsOff = 0, bytesOff = 0, clsOff = 0, distOff = 0, open = 0;
+    for (size_t k = 0; k < bitsA.size(); ++k) { bitsOff += popc(bitsA[k] ^ bitsB[k]); open += popc(bitsA[k]); }
+    for (size_t k = 0; k < bytesA.size(); ++k) bytesOff += std::abs(int(bytesA[k]) - int(bytesB[k])) > 1;
+    for (size_t k = 0; k < clsA.size(); ++k) {
+      if (clsA[k] != clsB[k]) { ++clsOff; continue; }
+      const float da = distA[k], db = distB[k];
+      if (!(da == db || std::fabs(da - db) <= 1e-5f * std::fabs(da) + 1e-3f)) ++distOff;
+    }
+    const double rays = double(n * nd), vrays = double(clsA.size());
+    std::printf("info: backends: %zu sensors x %zu directions (%zu open), OptiX vs CUDA: bits %zu, bytes %zu, view classes %zu, "
+                "distances %zu off of %.0f view rays\n", n, nd, open, bitsOff, bytesOff, clsOff, distOff, vrays);
+    CHECK(open > rays / 20);
+    CHECK(double(bitsOff) <= 1e-5 * rays && double(bytesOff) <= 1e-5 * rays);
+    CHECK(double(clsOff) <= 1e-5 * vrays && double(distOff) <= 1e-5 * vrays);
   }
-  size_t bitsOff = 0, bytesOff = 0, clsOff = 0, distOff = 0, open = 0;
-  for (size_t k = 0; k < bitsA.size(); ++k) { bitsOff += popc(bitsA[k] ^ bitsB[k]); open += popc(bitsA[k]); }
-  for (size_t k = 0; k < bytesA.size(); ++k) bytesOff += std::abs(int(bytesA[k]) - int(bytesB[k])) > 1;
-  for (size_t k = 0; k < clsA.size(); ++k) {
-    if (clsA[k] != clsB[k]) { ++clsOff; continue; }
-    const float da = distA[k], db = distB[k];
-    if (!(da == db || std::fabs(da - db) <= 1e-5f * std::fabs(da) + 1e-3f)) ++distOff;
-  }
-  const double rays = double(n * nd), vrays = double(clsA.size());
-  std::printf("info: backends: %zu sensors x %zu directions (%zu open), OptiX vs CUDA: bits %zu, bytes %zu, view classes %zu, "
-              "distances %zu off of %.0f view rays\n", n, nd, open, bitsOff, bytesOff, clsOff, distOff, vrays);
-  CHECK(open > rays / 20);
-  CHECK(double(bitsOff) <= 1e-5 * rays && double(bytesOff) <= 1e-5 * rays);
-  CHECK(double(clsOff) <= 1e-5 * vrays && double(distOff) <= 1e-5 * vrays);
   if (!err.empty()) std::printf("backends: last error: %s\n", err.c_str());
   gpu_destroy(a);
   gpu_destroy(b);
@@ -195,9 +213,9 @@ int check_gpu(const char* testsDir) {
   CHECK(gpu_build(*g, t, {Slot{}}, err));
   CHECK(gpu_stats(*g).gasBytes > 0);
   // OptiX's estimate of a build's peak, from the counts alone, covers what the build made (the VRAM admission rests on it)
-  const size_t est = gpu_build_bytes(*g, t.v.size(), t.i.size(), false, err);
+  const size_t est = gpu_build_bytes(*g, t.v.size(), t.i.size(), false, true, err);
   CHECK(est != SIZE_MAX && est >= gpu_stats(*g).gasBytes && est >= gpu_stats(*g).buildOutputBytes);
-  CHECK(gpu_build_bytes(*g, 0, 0, false, err) == 0);
+  CHECK(gpu_build_bytes(*g, 0, 0, false, true, err) == 0);
 
   // sensors: s0 under the box, s1 open, s2 facing down on the ground, s3 above the box looking down, s4 inside the box
   Sensors s;
@@ -220,6 +238,11 @@ int check_gpu(const char* testsDir) {
   CHECK(gpu_set_scene(*g, s, D, err));
 
   const unsigned flags = gpu_ray_flags(false, false);
+  {   // a set cancel ends the trace before a launch
+    const std::atomic<bool> cancelNow{true};
+    std::string cancelErr;
+    CHECK(!gpu_trace(*g, 0, nc, flags, cancelErr, &cancelNow) && cancelErr == "cancelled");
+  }
   CHECK(gpu_trace(*g, 0, nc, flags, err));
   std::vector<uint32_t> bits;
   CHECK(gpu_download_bits(*g, nc, bits, err));
@@ -238,11 +261,6 @@ int check_gpu(const char* testsDir) {
     CHECK(bit(1, d) == (dotf(s.n[1], D[d]) > 0 && !hits_box(s.p[1], D[d], lo, hi) ? 1u : 0u));
   }
 
-  {   // a set cancel ends the trace before a launch
-    const std::atomic<bool> cancelNow{true};
-    std::string cancelErr;
-    CHECK(!gpu_trace(*g, 0, nc, flags, cancelErr, &cancelNow) && cancelErr == "cancelled");
-  }
   // reduce: counts (W = 1, no cos), then cosine-weighted against a CPU loop over the same bits
   std::vector<float> W(nDir, 1.f);
   std::vector<double> out(nc);

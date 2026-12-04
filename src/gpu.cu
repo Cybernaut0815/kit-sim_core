@@ -403,9 +403,9 @@ void gpu_destroy(Gpu* g) {
 // Device bytes a build of nTris triangles over nVerts vertices peaks at, from the counts alone: no buffer is touched.
 // OptiX: the inputs, its temp and uncompacted output at once, then the output and its compacted copy (OptiX's own
 // estimate). CUDA: the scene (built on the host), at most bvh_bytes.
-size_t gpu_build_bytes(Gpu& g, size_t nVerts, size_t nTris, bool slotted, std::string& err) {
+size_t gpu_build_bytes(Gpu& g, size_t nVerts, size_t nTris, bool slotted, bool split, std::string& err) {
   if (!nTris) return 0;
-  if (!g.optix) return bvh_bytes(nTris);
+  if (!g.optix) return bvh_bytes(nTris, split);
 #if DAYLIGHT_OPTIX
   unsigned flag = OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;   // flags do not change the sizes
   OptixBuildInput bi = {};

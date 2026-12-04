@@ -137,9 +137,9 @@ std::string gpu_backend(const Gpu& g);   // "optix", or "cuda (OptiX: <why not>)
 // transmitting ones; else one record, the layout of an all-opaque scene. Geometry flags are fixed at build: a slot that
 // starts or stops transmitting rebuilds.
 bool gpu_build(Gpu& g, const Tris& t, const std::vector<Slot>& slots, std::string& err, bool perSlot = false);
-// Device bytes gpu_build of nTris triangles over nVerts vertices peaks at (OptiX's estimate from the counts alone);
-// SIZE_MAX with err when OptiX cannot say.
-size_t gpu_build_bytes(Gpu& g, size_t nVerts, size_t nTris, bool slotted, std::string& err);
+// Device bytes gpu_build of nTris triangles over nVerts vertices peaks at (OptiX's estimate from the counts alone; the
+// CUDA backend: bvh_bytes, split = bvh_splits of the build's slots); SIZE_MAX with err when OptiX cannot say.
+size_t gpu_build_bytes(Gpu& g, size_t nVerts, size_t nTris, bool slotted, bool split, std::string& err);
 // Frees the per-run device buffers (chunk buffers; with sensors, the sensor points, normals and ids) before a big allocation.
 void gpu_trim(Gpu& g, bool sensors);
 bool gpu_set_slots(Gpu& g, const std::vector<Slot>& slots, std::string& err);   // hit records (every run; same count as the build)
@@ -233,7 +233,8 @@ unsigned gpu_bounce_flags(bool cullBackfaces);
 
 // ------------------------------------------------------------------ gpu.cu <-> the CUDA backend (bvh.cpp, trace_cuda.cu)
 enum TraceProg : int { kBits, kBytes, kBounce, kView };   // the raygens (OptiX program groups / CUDA kernels)
-size_t bvh_bytes(size_t nTris);   // the device bytes bvh_build's blob takes at most for nTris triangles (0 for none)
+bool bvh_splits(const std::vector<Slot>& slots);   // bvh_build may split thin triangles: no slot transmits
+size_t bvh_bytes(size_t nTris, bool split);   // the device bytes bvh_build's blob takes at most for nTris triangles (0 for none)
 // The CUDA backend's scene of t (bvh.h) into blob, host side: slot words from t.slot when slotted (kTriTranslucent where
 // that Slot transmits), else 0. Throws std::bad_alloc when host memory runs out.
 bool bvh_build(const Tris& t, const std::vector<Slot>& slots, bool slotted, std::vector<float4>& blob, std::string& err);

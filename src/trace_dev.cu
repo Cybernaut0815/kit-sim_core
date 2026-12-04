@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Commons-Clause-1.0
 // The device programs of both ray tracing backends, one source. Compiled to OptiX-IR and embedded (the OptiX backend), and
 // as plain CUDA kernels by trace_cuda.cu with DAYLIGHT_RT_CUDA (the CUDA backend: rt_cuda.cuh's BVH). The backends differ
-// only in rt_trace and the hit it returns; every rule below is shared.
-// raygen bits: one launch index per (sensor i, 32-direction word w), bit k of bits[w*nc + i] = direction w*32+k is in
-// the sensor's hemisphere and unoccluded; raygen bytes (a slot transmits): the same launch, bytes[d*nc + i] = the
-// transmittance along direction d instead (x255, 0 = culled or blocked); raygen bounce: one launch index per sensor, the
-// paths of reflected light (--bounces) binned into dc[b*nc + i]; raygen view (views): the launch of raygen bits, the
-// class and distance of each direction's closest hit into cls / dist[d*nc + i].
+// in rt_trace and the hit it returns, and in the order a thread takes its work in (RT_WORDS: an identity on OptiX,
+// the CUDA backend's in rt_cuda.cuh; every ray stays the same ray); every rule below is shared.
+// raygen bits: one launch index per (sensor i, 32-direction word w; the CUDA backend: kRtWords words), bit k of
+// bits[w*nc + i] = direction w*32+k is in the sensor's hemisphere and unoccluded; raygen bytes (a slot transmits): one
+// launch index per (sensor, word), bytes[d*nc + i] = the transmittance along direction d instead (x255, 0 = culled or
+// blocked); raygen bounce: one launch index per sensor, the paths of reflected light (--bounces) binned into
+// dc[b*nc + i]; raygen view (views): one launch index per (sensor, word), the class and distance of each direction's
+// closest hit into cls / dist[d*nc + i].
 #include <cfloat>
 #include "glass.h"
 #include "params.h"
@@ -95,6 +97,7 @@ static __forceinline__ __device__ HitObj rt_trace(float3 o, float3 d, float tmin
   static __forceinline__ __device__ void rg_##name(uint3 li);                              \
   extern "C" __global__ void __raygen__##name() { rg_##name(optixGetLaunchIndex()); }      \
   static __forceinline__ __device__ void rg_##name(uint3 li)
+#define RT_WORDS(w, y) if (const unsigned w = (y); true)   // raygen bits: launch index y is the direction word
 
 // The candidate of the any-hit program, as transmit reads it.
 struct AnyHit {
@@ -174,22 +177,24 @@ static __forceinline__ __device__ float past_own_plane(float3 o, float3 d, float
 
 // Every slot opaque: no payload, no any-hit (the hot path of default runs; byte mode has its own raygen).
 RAYGEN(bits) {
-  const unsigned i = li.x, w = li.y;
+  const unsigned i = li.x;
   const float3 n = params.N[i];
   const float3 o = offset_ray(params.P[i], n);
-  unsigned word = 0;
   Blocker last;
-  for (unsigned k = 0; k < 32; ++k) {
-    const unsigned d = w * 32 + k;
-    if (d >= params.nDir) break;
-    const float3 dir = params.D[d];
-    if (n.x * dir.x + n.y * dir.y + n.z * dir.z <= 0.f) continue;   // hemisphere cull
-    // tmin 1e-5 m: ignore hits at the origin (sensor exactly in an occluder plane), as Radiance does; scenes are in metres
-    const HitObj ho = rt_trace(o, dir, 1e-5f, FLT_MAX, params.rayFlags | kRayFirstHit, last);
-    if (!ho.hit()) word |= 1u << k;
-    else if (own_hit(ho, n) && past_own_plane(o, params.D[d], n, false) > 0.f) word |= 1u << k;   // D reloaded: see own_hit
+  RT_WORDS(w, li.y) {   // the launch index's word; the CUDA backend: its words, one Blocker through all (rt_cuda.cuh)
+    unsigned word = 0;
+    for (unsigned k = 0; k < 32; ++k) {
+      const unsigned d = w * 32 + k;
+      if (d >= params.nDir) break;
+      const float3 dir = params.D[d];
+      if (n.x * dir.x + n.y * dir.y + n.z * dir.z <= 0.f) continue;   // hemisphere cull
+      // tmin 1e-5 m: ignore hits at the origin (sensor exactly in an occluder plane), as Radiance does; scenes are in metres
+      const HitObj ho = rt_trace(o, dir, 1e-5f, FLT_MAX, params.rayFlags | kRayFirstHit, last);
+      if (!ho.hit()) word |= 1u << k;
+      else if (own_hit(ho, n) && past_own_plane(o, params.D[d], n, false) > 0.f) word |= 1u << k;   // D reloaded: see own_hit
+    }
+    params.bits[w * params.nc + i] = word;
   }
-  params.bits[w * params.nc + i] = word;
 }
 
 // Byte mode (a slot transmits): T = the transmittance along the ray, multiplied at every translucent crossing (transmit);
@@ -226,7 +231,7 @@ RAYGEN(bytes) {
   }
 }
 
-// Views, launched as raygen bits: a warp traces one direction for 32 neighbouring sensors. Direction d = row * nAz +
+// Views, a launch index per (sensor, direction word): a warp traces one direction for 32 neighbouring sensors. Direction d = row * nAz +
 // column, one point per cell (jitter: uniform in the cell's solid angle, seeded by the global element, d and the side, so
 // chunks and launches change nothing; else the cell's middle in azimuth and in sine of elevation), in the sensor's frame
 // (forward = n, right = horizontal, up; a level gaze: forward = n turned level, up = +z) or, 360 mode, the world's

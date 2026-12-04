@@ -305,6 +305,18 @@ static __forceinline__ __device__ HitObj rt_trace(float3 o, float3 d, float tmin
   return h;
 }
 
+// Raygen bits traces kRtWords direction words per thread, launch index y = the words [y * kRtWords, + kRtWords): its
+// Blocker lives through all of them, so only every kRtWords-th word starts without a guess (after the suns' order,
+// run.cpp, such starts were half the nodes walked on the bench's box soup). A constant: what a Blocker answers depends
+// on the rays before it in the thread, and results must not depend on how a run is launched. Two: the box soup 10 %
+// faster at 0.3 M triangles, 22 % at 12 M. With 4 / 8 words the soup gains 16 / 18 %, but the GPU then has that many
+// times the directions in flight at once and the triangles they hit fall out of its cache: a tessellated sphere
+// 3.2 / 4.5 % slower, 200,000 faces of bhs.usd 7.8 % slower with 8. Byte mode keeps one word per thread: a thread's
+// time bounds its launch (gpu_trace), and a ray through translucent boxes can cost thousands.
+constexpr unsigned kRtWords = 2;
+#define RT_WORDS(w, y) \
+  for (unsigned w = (y) * kRtWords, w##End = min(w + kRtWords, (params.nDir + 31) / 32); w < w##End; ++w)
+
 #ifdef DAYLIGHT_RT_STATS
 static __forceinline__ __device__ void rt_stats_begin() {
   for (int k = 0; k < 3 * kStN; ++k) rt_tl[k][threadIdx.x] = 0;

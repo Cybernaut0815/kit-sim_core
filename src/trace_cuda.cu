@@ -16,12 +16,14 @@ bool cuda_rt_params(const Params& p, std::string& err) {
   return true;
 }
 
-// nx x ny launch indices (x the sensor: a warp = 32 neighbouring sensors on one direction word), y in slices of at most
-// 65535 (the grid's y limit).
+// nx x ny launch indices (x the sensor: a warp = 32 neighbouring sensors on one direction word; raygen bits: ny words
+// come in, an index is kRtWords of them, rt_cuda.cuh), y in slices of at most 65535 (the grid's y limit).
 bool cuda_rt_launch(int prog, size_t nx, size_t ny, std::string& err) {
+  if (prog == kBits) ny = (ny + kRtWords - 1) / kRtWords;
   const unsigned block = 128, gx = unsigned((nx + block - 1) / block);
   for (size_t y0 = 0; y0 < ny; y0 += 65535) {
-    const dim3 grid(gx, unsigned(std::min<size_t>(65535, ny - y0)));
+    const unsigned rows = unsigned(std::min<size_t>(65535, ny - y0));
+    const dim3 grid(gx, rows);
     const unsigned X = unsigned(nx), Y = unsigned(ny), Y0 = unsigned(y0);
     switch (prog) {
       case kBits: k_rt_bits<<<grid, block>>>(X, Y, Y0); break;

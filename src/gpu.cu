@@ -63,8 +63,9 @@ static size_t view_dist(size_t n) { return (n + 255) & ~size_t(255); }   // offs
 #define OXL(call) do { OptixResult r_ = (call); if (r_ != OPTIX_SUCCESS) { err = std::string(#call) + ": " + optixGetErrorString(r_) + "\n" + log; return false; } } while (0)
 #endif
 
-// One launch of raygen prog over nx x ny launch indices with p, timed by the GPU events into ms (the params copy before
-// the first event, so not in the trace time).
+// One launch of raygen prog over nx x ny launch indices with p (kBits: ny direction words, which the CUDA backend
+// groups: cuda_rt_launch), timed by the GPU events into ms (the params copy before the first event, so not in the
+// trace time).
 static bool trace_launch(Gpu& g, int prog, Params& p, size_t nx, size_t ny, float& ms, std::string& err) {
 #if DAYLIGHT_OPTIX
   if (g.optix) {

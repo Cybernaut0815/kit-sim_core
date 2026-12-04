@@ -111,6 +111,7 @@ bool bvh_build(const Tris& t, const std::vector<Slot>& slots, bool slotted, std:
 
   BVH_STATS(lap();)
   const size_t nNodes = nodes.size() / 4;
+  if (kBvhHeadBytes + nNodes * kBvhNodeBytes > UINT32_MAX) { err = "gpu_build: the BVH's nodes take more than 4 GiB"; return false; }   // BvhHead's offsets
   const size_t head = kBvhHeadBytes / sizeof(float4);
   blob.resize(head + nodes.size() + 3 * N);
   BvhHead h{uint32_t(nNodes), uint32_t(N), kBvhHeadBytes, uint32_t(kBvhHeadBytes + nNodes * kBvhNodeBytes)};

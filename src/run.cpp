@@ -589,6 +589,36 @@ static bool run_daylight(const std::vector<SimulationMeshView>& meshes, const We
   // anyway (the other is culled): tau once without the rule, whichever way it is wound.
   for (size_t s = 0; !opt.cullBackfaces && s < slots.size() && s < thin.size(); ++s) slots[s].flags |= thin[s];
 
+  // The CUDA backend traces the suns by time of day, each time's days in turn (every other time backwards, so the path
+  // goes on from the day it stopped at): step by step through a year a thread's consecutive rays lie an hour, ~15
+  // degrees, apart; at one time of day on consecutive days under half a degree, and what blocked one ray most likely
+  // blocks the next (rt_cuda.cuh's Blocker). sunAt[j] = where the step order's sun j sits in the table now. Every sun
+  // keeps its step, weight and series column; a sum adds its suns in table order (its last bits may move), and a ray
+  // that grazes an edge may be answered differently, the Blocker remembering another triangle: against a step-order
+  // run the same within golden.py's parity, not byte for byte. The dumps go back to step order. OptiX keeps the step
+  // order (its sums bit for bit).
+  std::vector<uint32_t> sunAt;
+  if (g && nSun > 1 && gpu_backend(*g) != "optix") {
+    std::vector<uint32_t> ord(nSun);   // table position -> the step order's sun
+    for (size_t j = 0; j < nSun; ++j) ord[j] = static_cast<uint32_t>(j);
+    const auto minute = [&](uint32_t j) { return std::lround(steps[static_cast<size_t>(sunStep[j])].hour * 60.0); };
+    std::stable_sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) { return minute(a) < minute(b); });
+    bool back = false;
+    for (size_t a = 0, b; a < nSun; a = b, back = !back) {
+      for (b = a + 1; b < nSun && minute(ord[b]) == minute(ord[a]);) ++b;
+      if (back) std::reverse(ord.begin() + static_cast<ptrdiff_t>(a), ord.begin() + static_cast<ptrdiff_t>(b));
+    }
+    const auto reorder = [&](auto first) {   // first[j] = what the sun now at table position j had
+      const std::vector old(first, first + static_cast<ptrdiff_t>(nSun));
+      for (size_t j = 0; j < nSun; ++j) first[static_cast<ptrdiff_t>(j)] = old[ord[j]];
+    };
+    reorder(D.begin() + static_cast<ptrdiff_t>(sun0));
+    reorder(sunStep.begin()); reorder(sunRad.begin()); reorder(sunVis.begin());
+    for (std::vector<float>& W : Wq) reorder(W.begin() + static_cast<ptrdiff_t>(sun0));
+    sunAt.resize(nSun);
+    for (size_t j = 0; j < nSun; ++j) sunAt[ord[j]] = static_cast<uint32_t>(j);
+  }
+
   stage = "making the sensors";
   const auto tSens = Clk::now();
   Sensors sens;
@@ -669,17 +699,28 @@ static bool run_daylight(const std::vector<SimulationMeshView>& meshes, const We
       }
       out.stats.reduceMs += ms(tRed);
       if (opt.progress) opt.progress->store(double(i0 + nc) / double(nSens));
-      if (bf && translucent) {   // direction-major bytes on the device -> row-major [nc x nDir] rows
+      if (bf && translucent) {   // direction-major bytes on the device -> row-major [nc x nDir] rows, the suns in step order
         if (!gpu_download_bytes(*g, nc, byteBuf, err)) return false;
         byteRows.resize(nc * nDir);
-        for (size_t d = 0; d < nDir; ++d)
-          for (size_t i = 0; i < nc; ++i) byteRows[i * nDir + d] = byteBuf[d * nc + i];
+        for (size_t d = 0; d < nDir; ++d) {
+          const size_t at = d < sun0 || sunAt.empty() ? d : sun0 + sunAt[d - sun0];
+          for (size_t i = 0; i < nc; ++i) byteRows[i * nDir + d] = byteBuf[at * nc + i];
+        }
         if (std::fwrite(byteRows.data(), 1, byteRows.size(), bf.get()) != byteRows.size()) { err = "write failed: " + opt.dumpBitsPath; return false; }
       } else if (bf) {   // word-major on the device -> row-major [nc x nWords] rows
         if (!gpu_download_bits(*g, nc, bitsBuf, err)) return false;
         bitRows.resize(nc * nWords);
         for (size_t wi = 0; wi < nWords; ++wi)
           for (size_t i = 0; i < nc; ++i) bitRows[i * nWords + wi] = bitsBuf[wi * nc + i];
+        if (!sunAt.empty())   // the suns' bits back in step order
+          par_for(nc, [&](size_t i) {
+            uint32_t* row = &bitRows[i * nWords];
+            for (size_t j = 0; j < nSun; ++j) {
+              const size_t at = sun0 + sunAt[j], d = sun0 + j;
+              const uint32_t bit = bitsBuf[(at >> 5) * nc + i] >> (at & 31) & 1u;
+              row[d >> 5] = (row[d >> 5] & ~(1u << (d & 31))) | bit << (d & 31);
+            }
+          });
         if (std::fwrite(bitRows.data(), 4, bitRows.size(), bf.get()) != bitRows.size()) { err = "write failed: " + opt.dumpBitsPath; return false; }
       }
       if (series) {

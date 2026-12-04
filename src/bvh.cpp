@@ -61,6 +61,37 @@ size_t bvh_bytes(size_t nTris, bool split) {   // a node and a triangle per refe
 
 static float bits(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
 
+// tinybvh's presplit hands a triangle a second piece where its priority (the cube root of: its box's longest side
+// squared x the box's half area less the triangle's area) is over 1 / kBvhSplit of the mean. Its pass over the
+// triangles is serial (0.65 s at 12 M, split or not), so it runs only where that holds for any: the same measure here,
+// on all cores (a tenth to spare, for tinybvh's own cube root).
+static bool thin(const Tris& t) {
+  const size_t N = t.i.size(), B = size_t(1) << 16, tasks = (N + B - 1) / B;
+  std::vector<double> sum(tasks);
+  std::vector<float> top(tasks);
+  par_for(tasks, [&](size_t task) {
+    double s = 0;
+    float m = 0;
+    for (size_t k = task * B, end = std::min(N, k + B); k < end; ++k) {
+      const float3 a = t.v[t.i[k].x], b = t.v[t.i[k].y], c = t.v[t.i[k].z];
+      const float ex = std::max(a.x, std::max(b.x, c.x)) - std::min(a.x, std::min(b.x, c.x));
+      const float ey = std::max(a.y, std::max(b.y, c.y)) - std::min(a.y, std::min(b.y, c.y));
+      const float ez = std::max(a.z, std::max(b.z, c.z)) - std::min(a.z, std::min(b.z, c.z));
+      const float e = std::max(ex, std::max(ey, ez));
+      const float ux = b.x - a.x, uy = b.y - a.y, uz = b.z - a.z, wx = c.x - a.x, wy = c.y - a.y, wz = c.z - a.z;
+      const float nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
+      const float p = std::cbrt(e * e * std::max(0.f, ex * ey + ey * ez + ez * ex - 0.5f * std::sqrt(nx * nx + ny * ny + nz * nz)));
+      s += p;
+      m = std::max(m, p);
+    }
+    sum[task] = s;
+    top[task] = m;
+  });
+  double s = 0, m = 0;
+  for (size_t k = 0; k < tasks; ++k) { s += sum[k]; m = std::max(m, double(top[k])); }
+  return m * double(N) * kBvhSplit > 0.9 * s;
+}
+
 bool bvh_build(const Tris& t, const std::vector<Slot>& slots, bool slotted, std::vector<float4>& blob, std::string& err) {
   const size_t N = t.i.size();
   blob.clear();
@@ -81,6 +112,7 @@ bool bvh_build(const Tris& t, const std::vector<Slot>& slots, bool slotted, std:
 #else
 #define BVH_STATS(...)
 #endif
+  bool split = bvh_splits(slots) && thin(t);
   // tinybvh reads 16-byte vertices (a 12-byte stride would read past the last one)
   std::vector<tinybvh::bvhvec4> v(t.v.size());
   for (size_t k = 0; k < v.size(); ++k) v[k] = tinybvh::bvhvec4(t.v[k].x, t.v[k].y, t.v[k].z, 0.f);
@@ -92,7 +124,7 @@ bool bvh_build(const Tris& t, const std::vector<Slot>& slots, bool slotted, std:
   // tests a ray, the trace 1.7 x as fast, the same bits; a box soup, a city, a sphere, a room: no or 2 % more
   // references. A ray can meet a split triangle in two leaves, at the same t: nothing to a first or a closest hit, but
   // a translucent crossing would count twice, so a scene with a slot that transmits is built unsplit. So is one whose
-  // split tree is too deep for the stack.
+  // split tree is too deep for the stack, and one with no triangle thin enough for a second piece (thin, above).
   using Node = tinybvh::BVH::BVHNode;
   tinybvh::BVH bvh;
   bvh.settings.presplitFactor = kBvhSplit;
@@ -100,7 +132,7 @@ bool bvh_build(const Tris& t, const std::vector<Slot>& slots, bool slotted, std:
   std::vector<float4> nodes;
   size_t R = N;   // references: the triangles, and the pieces of the split ones
   float wide = 0.f;
-  for (bool split = bvh_splits(slots);; split = false) {
+  for (;; split = false) {
     bvh.settings.usePresplitting = split;
     bvh.Build(tinybvh::bvhvec4slice(v.data(), uint32_t(v.size())), reinterpret_cast<const uint32_t*>(t.i.data()), uint32_t(N));
     R = bvh.idxCount;

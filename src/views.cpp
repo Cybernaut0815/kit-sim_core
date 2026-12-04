@@ -323,6 +323,9 @@ static bool run_views(const std::vector<SimulationMeshView>& meshes, const Optio
                  st.gasBytes / 1048576.0, st.buildMs, out.stats.launches, double(out.stats.rays), out.stats.traceMs,
                  out.stats.traceMs > 0 ? double(out.stats.rays) / out.stats.traceMs / 1e6 : 0.0, out.stats.reduceMs, chunkBytes / 1048576.0);
     std::fprintf(stderr, "info: longest launch %.0f ms\n", st.maxLaunchMs);
+#ifdef DAYLIGHT_RT_STATS
+    cuda_rt_stats_print();
+#endif
   }
   return true;
 }

@@ -236,6 +236,9 @@ size_t bvh_bytes(size_t nTris);   // the device bytes bvh_build's blob takes at 
 bool bvh_build(const Tris& t, const std::vector<Slot>& slots, bool slotted, std::vector<float4>& blob, std::string& err);
 bool cuda_rt_params(const Params& p, std::string& err);                    // the kernels' launch parameters
 bool cuda_rt_launch(int prog, size_t nx, size_t ny, std::string& err);    // raygen prog over nx x ny launch indices, async
+#ifdef DAYLIGHT_RT_STATS
+void cuda_rt_stats_print();   // the counter build's counts so far, to stderr (rt_cuda.cuh)
+#endif
 
 // ------------------------------------------------------------------ run.cpp
 bool npy_write_header(std::FILE* f, size_t rows, size_t cols, const char* descr);   // .npy v1.0 [rows x cols] C order, descr "<f8" / "<f4" / "<u4" / "<u1"

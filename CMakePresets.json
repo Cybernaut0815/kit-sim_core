@@ -27,6 +27,13 @@
       "cacheVariables": { "DAYLIGHT_OPTIX": "OFF" }
     },
     {
+      "name": "vs2022-stats",
+      "displayName": "vs2022, the CUDA tracer's counter build (slow; tuning only)",
+      "inherits": "vs2022",
+      "binaryDir": "${sourceDir}/build-stats",
+      "cacheVariables": { "DAYLIGHT_RT_STATS": "ON" }
+    },
+    {
       "name": "linux",
       "displayName": "Linux: Ninja Multi-Config, gcc + CUDA 12.x (OptiX when OptiX_INSTALL_DIR has its headers)",
       "generator": "Ninja Multi-Config",
@@ -40,6 +47,7 @@
     { "name": "debug", "configurePreset": "vs2022", "configuration": "Debug" },
     { "name": "release-usd", "configurePreset": "vs2022-usd", "configuration": "RelWithDebInfo" },
     { "name": "release-cuda", "configurePreset": "vs2022-cuda", "configuration": "RelWithDebInfo" },
+    { "name": "release-stats", "configurePreset": "vs2022-stats", "configuration": "RelWithDebInfo" },
     { "name": "linux-release", "configurePreset": "linux", "configuration": "RelWithDebInfo" }
   ],
   "testPresets": [

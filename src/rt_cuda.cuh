@@ -43,9 +43,34 @@ struct HitObj {
   __forceinline__ __device__ float3 dir() const { return d; }
 };
 
+// The counter build (CMake DAYLIGHT_RT_STATS: slow, for tuning, never shipped): what the rays cost, in counts no clock
+// or GPU temperature moves. Per raygen and ray mode: trace calls and those that hit; inner nodes fetched and those with
+// no child entered; leaves entered, triangles tested there; the stack's deepest level. The Blocker: tested, blocked;
+// walks that ended blocked after a failed test (missB) or with none to test (coldB; freshB: the thread's first ray) and
+// their nodes, which a better guess could save; rays the blocker before the failed one (oldHit) or the one forgotten
+// after an open ray (goneHit) would have blocked. Closest hits: popped nodes / leaves / their triangles entered behind
+// the hit found since (behind*). A ray counts in registers (rt::Tally), a thread in its column of rt_tl, a kernel's
+// end adds the columns to rt_stat; -v prints them (cuda_rt_stats_print). RT_STATS(code): code in this build only.
+#ifdef DAYLIGHT_RT_STATS
+enum { kStRays, kStHits, kStNodes, kStDead, kStLeaves, kStTris, kStAsk, kStAskHit, kStMissB, kStMissNodes, kStOldHit, kStColdB,
+       kStColdNodes, kStFreshB, kStFreshNodes, kStGoneHit, kStBehindN, kStBehindL, kStBehindT, kStSp, kStN };
+static const char* const kStName[] = {"rays", "hits", "nodes", "dead", "leaves", "tris", "ask", "askHit", "missB", "missNodes", "oldHit", "coldB",
+                                      "coldNodes", "freshB", "freshNodes", "goneHit", "behindN", "behindL", "behindT", "spMax"};
+static_assert(sizeof kStName / sizeof *kStName == kStN, "a name per counter");
+enum { kSt_bits, kSt_bytes, kSt_view, kSt_bounce, kStProgs };
+__shared__ unsigned rt_tl[3 * kStN][128];                   // [mode x counter][thread of the block: RAYGEN's launch bound]
+__device__ unsigned long long rt_stat[kStProgs][3][kStN];   // [raygen][mode][counter], over the process
+#define RT_STATS(...) __VA_ARGS__
+#else
+#define RT_STATS(...)
+#endif
+
 // What blocked a thread's first-hit ray before (see rt::trace): the triangle in the scene's order; ~0u: none, or the
 // ray before was not blocked by an opaque one.
-struct Blocker { unsigned tri = ~0u; };
+struct Blocker {
+  unsigned tri = ~0u;
+  RT_STATS(unsigned old = ~0u; unsigned gone = ~0u; bool fresh = true;)   // the one before tri; the last one forgotten; no ray yet
+};
 
 namespace rt {
 
@@ -121,6 +146,49 @@ struct Crossing {
 
 enum Mode { kOcclude, kTransmit, kClosest };
 
+#ifdef DAYLIGHT_RT_STATS
+// One trace call's counts (see kSt* above); its end sorts the walk by how it began and adds all to the thread's column.
+struct Tally {
+  unsigned c[kStN] = {};
+  float near[kBvhDepth];   // entry t per stack level (closest hits: what a pop could skip)
+  int m;
+  Blocker* bl = nullptr;   // set while a walk runs with a Blocker
+  unsigned failed = ~0u;   // the blocker whose test failed before the walk
+  bool fresh = false, blocked = false, hit = false;
+  __forceinline__ __device__ explicit Tally(int mode) : m(mode) { c[kStRays] = 1; }
+  static __forceinline__ __device__ bool blocks(const Ray& r, const float4* tris, unsigned k, bool cull, float tmin, float tmax) {
+    const float4* q = tris + 3 * size_t(k);
+    const float4 a = __ldg(q), b = __ldg(q + 1), e = __ldg(q + 2);
+    const float3 v[3] = {make_float3(a.x, a.y, a.z), make_float3(b.x, b.y, b.z), make_float3(e.x, e.y, e.z)};
+    float t, b1, b2;
+    bool front, own;
+    return tri(r, v, cull, t, b1, b2, front, own) && t >= tmin && t <= tmax;
+  }
+  // The walk starts with Blocker b: its test failed, or it had none.
+  __forceinline__ __device__ void walk(Blocker* b, const Ray& r, const float4* tris, bool cull, float tmin, float tmax) {
+    bl = b; failed = b->tri; fresh = b->fresh; b->fresh = false;
+    const unsigned other = failed != ~0u ? b->old : b->gone;
+    if (other != ~0u && other != failed && blocks(r, tris, other, cull, tmin, tmax)) ++c[failed != ~0u ? kStOldHit : kStGoneHit];
+  }
+  __forceinline__ __device__ void push(int sp, float entry) { near[sp - 1] = entry; if (unsigned(sp) > c[kStSp]) c[kStSp] = unsigned(sp); }
+  __forceinline__ __device__ void pop(int sp, uint2 cur, float tcur) {
+    if (m != kClosest || !(near[sp] > tcur * 1.00000048f)) return;
+    if (cur.y) { ++c[kStBehindL]; c[kStBehindT] += cur.y; } else ++c[kStBehindN];
+  }
+  __forceinline__ __device__ ~Tally() {
+    c[kStHits] = hit;
+    if (bl && blocked) {
+      if (failed != ~0u) { ++c[kStMissB]; c[kStMissNodes] = c[kStNodes]; bl->old = failed; }
+      else { ++c[kStColdB]; c[kStColdNodes] = c[kStNodes]; if (fresh) { ++c[kStFreshB]; c[kStFreshNodes] = c[kStNodes]; } }
+    } else if (bl && failed != ~0u) bl->gone = failed;
+    for (int k = 0; k < kStN; ++k) {
+      unsigned& s = rt_tl[m * kStN + k][threadIdx.x];
+      s = k == kStSp ? (s > c[k] ? s : c[k]) : s + c[k];
+    }
+  }
+};
+#endif
+
 // M: kOcclude (first hit, every triangle opaque), kTransmit (first opaque hit; translucent crossings multiply T, a
 // product under 1/510 ends the ray as a hit), kClosest (every triangle opaque).
 // bl (first hit only): the thread's Blocker. The opaque triangle that blocked its ray before is tested first: a
@@ -141,6 +209,7 @@ static __forceinline__ __device__ HitObj trace(float3 o, float3 d, float tmin, f
   const Ray r(o, d);
   float tcur = tmax;
   const bool ask = M != kClosest && bl;
+  RT_STATS(Tally st(M);)
   if (ask) {
     if (bl->tri != ~0u) {
       const float4* q = tris + 3 * size_t(bl->tri);
@@ -148,11 +217,14 @@ static __forceinline__ __device__ HitObj trace(float3 o, float3 d, float tmin, f
       const float3 v[3] = {make_float3(a.x, a.y, a.z), make_float3(b.x, b.y, b.z), make_float3(c.x, c.y, c.z)};
       float t, b1, b2;
       bool front, own;
+      RT_STATS(++st.c[kStAsk];)
       if (tri(r, v, cull, t, b1, b2, front, own) && t >= tmin && t <= tcur) {
         h.t = t; h.b1 = b1; h.b2 = b2; h.q = q; h.fr = front;
+        RT_STATS(++st.c[kStAskHit]; st.hit = true;)
         return h;
       }
     }
+    RT_STATS(st.walk(bl, r, tris, cull, tmin, tcur);)
     bl->tri = ~0u;   // until this ray's walk ends on an opaque triangle
   }
   uint2 stack[64];   // (ref, count): count 0 = a node, else a leaf of count triangles from ref
@@ -168,36 +240,44 @@ static __forceinline__ __device__ HitObj trace(float3 o, float3 d, float tmin, f
       const float tr = r.box(make_float3(c.x, c.y, c.z), make_float3(e.x, e.y, e.z), tmin, tcur);
       const uint2 L = make_uint2(__float_as_uint(a.w), __float_as_uint(c.w)), R = make_uint2(__float_as_uint(b.w), __float_as_uint(e.w));
       const bool hl = tl < __int_as_float(0x7f800000), hr = tr < __int_as_float(0x7f800000);
+      RT_STATS(++st.c[kStNodes];)
       if (hl && hr) {
         const bool rFirst = tr < tl;
         stack[sp++] = rFirst ? L : R;
+        RT_STATS(st.push(sp, rFirst ? tl : tr);)
         cur = rFirst ? R : L;
       } else if (hl || hr) cur = hl ? L : R;
       else {
+        RT_STATS(++st.c[kStDead];)
         if (sp == 0) return h;
         cur = stack[--sp];
+        RT_STATS(st.pop(sp, cur, tcur);)
       }
     }
+    RT_STATS(++st.c[kStLeaves];)
     for (unsigned k = cur.x; k < cur.x + cur.y; ++k) {
       const float4* q = tris + 3 * size_t(k);
       const float4 a = __ldg(q), b = __ldg(q + 1), c = __ldg(q + 2);
       const float3 v[3] = {make_float3(a.x, a.y, a.z), make_float3(b.x, b.y, b.z), make_float3(c.x, c.y, c.z)};
       float t, b1, b2;
       bool front, own;
+      RT_STATS(++st.c[kStTris];)
       if (!tri(r, v, cull, t, b1, b2, front, own) || !(t >= tmin && t <= tcur)) continue;
       if (M == kTransmit && (__float_as_uint(b.w) & kTriTranslucent)) {
         if (!own) continue;   // the other triangle on this edge crosses it
         if (transmit(params.slots[__float_as_uint(b.w) & ~kTriTranslucent], Crossing{v, d, front}, *T)) continue;
       }
       h.t = t; h.b1 = b1; h.b2 = b2; h.q = q; h.fr = front;
+      RT_STATS(st.hit = true;)
       if (M != kClosest) {
-        if (ask && (M == kOcclude || !(__float_as_uint(b.w) & kTriTranslucent))) bl->tri = k;
+        if (ask && (M == kOcclude || !(__float_as_uint(b.w) & kTriTranslucent))) { bl->tri = k; RT_STATS(st.blocked = true;) }
         return h;
       }
       tcur = t;
     }
     if (sp == 0) return h;
     cur = stack[--sp];
+    RT_STATS(st.pop(sp, cur, tcur);)
   }
 }
 
@@ -225,10 +305,26 @@ static __forceinline__ __device__ HitObj rt_trace(float3 o, float3 d, float tmin
   return h;
 }
 
+#ifdef DAYLIGHT_RT_STATS
+static __forceinline__ __device__ void rt_stats_begin() {
+  for (int k = 0; k < 3 * kStN; ++k) rt_tl[k][threadIdx.x] = 0;
+}
+static __forceinline__ __device__ void rt_stats_end(int prog) {
+  for (int k = 0; k < 3 * kStN; ++k) {
+    const unsigned long long v = rt_tl[k][threadIdx.x];
+    if (!v) continue;
+    if (k % kStN == kStSp) atomicMax(&rt_stat[prog][k / kStN][kStSp], v);
+    else atomicAdd(&rt_stat[prog][k / kStN][k % kStN], v);
+  }
+}
+#endif
+
 #define RAYGEN(name)                                                                                          \
   static __forceinline__ __device__ void rg_##name(uint3 li);                                                 \
   extern "C" __global__ void __launch_bounds__(128) k_rt_##name(unsigned nx, unsigned ny, unsigned y0) {     \
     const uint3 li = make_uint3(blockIdx.x * blockDim.x + threadIdx.x, y0 + blockIdx.y, 0);                 \
+    RT_STATS(rt_stats_begin();)                                                                               \
     if (li.x < nx && li.y < ny) rg_##name(li);                                                                \
+    RT_STATS(rt_stats_end(kSt_##name);)                                                                       \
   }                                                                                                           \
   static __forceinline__ __device__ void rg_##name(uint3 li)

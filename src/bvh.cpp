@@ -25,6 +25,11 @@
 #include <new>
 #include <stdexcept>
 #include <vector_functions.h>   // make_float4
+#ifdef DAYLIGHT_RT_STATS   // the counter build (rt_cuda.cuh): the tree in numbers, to stderr
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#endif
 
 namespace daylight {
 
@@ -47,12 +52,28 @@ bool bvh_build(const Tris& t, const std::vector<Slot>& slots, bool slotted, std:
   if (!N) return true;
   if (N > 0x7fffffffu || t.v.size() > 0xffffffffu) { err = "gpu_build: more than 2^31 triangles"; return false; }
   tinybvh::tinybvh_set_fatal_error_handler(fatal);
+#ifdef DAYLIGHT_RT_STATS
+  double lapMs[4] = {};   // vertices, tinybvh, layout, triangles
+  int laps = 0;
+  uint32_t depthMax = 0;
+  auto lapT = std::chrono::steady_clock::now();
+  const auto lap = [&] {
+    const auto now = std::chrono::steady_clock::now();
+    lapMs[laps++] = std::chrono::duration<double, std::milli>(now - lapT).count();
+    lapT = now;
+  };
+#define BVH_STATS(...) __VA_ARGS__
+#else
+#define BVH_STATS(...)
+#endif
   // tinybvh reads 16-byte vertices (a 12-byte stride would read past the last one)
   std::vector<tinybvh::bvhvec4> v(t.v.size());
   for (size_t k = 0; k < v.size(); ++k) v[k] = tinybvh::bvhvec4(t.v[k].x, t.v[k].y, t.v[k].z, 0.f);
+  BVH_STATS(lap();)
   tinybvh::BVH bvh;
   bvh.Build(tinybvh::bvhvec4slice(v.data(), uint32_t(v.size())), reinterpret_cast<const uint32_t*>(t.i.data()), uint32_t(N));
   if (bvh.idxCount != N) { err = "gpu_build: the BVH split triangles"; return false; }
+  BVH_STATS(lap();)
 
   // Depth-first: node 0 = the root, a child node gets the next index when its parent is laid out.
   using Node = tinybvh::BVH::BVHNode;
@@ -66,6 +87,7 @@ bool bvh_build(const Tris& t, const std::vector<Slot>& slots, bool slotted, std:
       const Item it = todo.back();
       todo.pop_back();
       if (it.depth > kBvhDepth) { err = "gpu_build: the BVH is deeper than " + std::to_string(kBvhDepth) + " levels"; return false; }
+      BVH_STATS(depthMax = std::max(depthMax, it.depth);)
       uint32_t ref[2], cnt[2];
       for (int c = 0; c < 2; ++c) {
         const uint32_t ci = bn[it.src].leftFirst + uint32_t(c);
@@ -87,6 +109,7 @@ bool bvh_build(const Tris& t, const std::vector<Slot>& slots, bool slotted, std:
     }
   }
 
+  BVH_STATS(lap();)
   const size_t nNodes = nodes.size() / 4;
   blob.resize(1 + nodes.size() + 3 * N);
   BvhHead h{uint32_t(nNodes), uint32_t(N), 16u, uint32_t(16 + nNodes * kBvhNodeBytes)};
@@ -103,6 +126,27 @@ bool bvh_build(const Tris& t, const std::vector<Slot>& slots, bool slotted, std:
     tri[3 * k + 1] = make_float4(b.x, b.y, b.z, bits(word));
     tri[3 * k + 2] = make_float4(c.x, c.y, c.z, 0.f);
   }
+#ifdef DAYLIGHT_RT_STATS
+  {   // leaves by size (1, 2, 3, 4, more), and outside = child boxes not inside their parent's box, bit for bit
+    lap();
+    size_t leaves = nNodes ? 0 : 1, hist[5] = {}, outside = 0;
+    uint32_t leafMax = nNodes ? 0 : uint32_t(N);
+    const auto u = [](float f) { uint32_t x; std::memcpy(&x, &f, 4); return x; };
+    for (size_t i = 0; i < nNodes; ++i) {
+      const float4* o = &nodes[4 * i];
+      const uint32_t ref[2] = {u(o[0].w), u(o[1].w)}, cnt[2] = {u(o[2].w), u(o[3].w)};
+      for (int c = 0; c < 2; ++c) {
+        if (cnt[c]) { ++leaves; ++hist[std::min<uint32_t>(cnt[c], 5) - 1]; leafMax = std::max(leafMax, cnt[c]); continue; }
+        const float4 &lo = o[2 * c], &hi = o[2 * c + 1], *k = &nodes[4 * size_t(ref[c])];
+        for (int b = 0; b < 4; b += 2)
+          outside += k[b].x < lo.x || k[b].y < lo.y || k[b].z < lo.z || k[b + 1].x > hi.x || k[b + 1].y > hi.y || k[b + 1].z > hi.z;
+      }
+    }
+    std::fprintf(stderr, "info: bvh-stats tris=%zu refs=%u nodes=%zu leaves=%zu leaf1=%zu leaf2=%zu leaf3=%zu leaf4=%zu leaf5up=%zu leafMax=%u depth=%u "
+                 "sah=%.4f outside=%zu msVerts=%.0f msBuild=%.0f msLayout=%.0f msTris=%.0f\n", N, bvh.idxCount, nNodes, leaves, hist[0], hist[1], hist[2],
+                 hist[3], hist[4], leafMax, depthMax, double(bvh.SAHCost()), outside, lapMs[0], lapMs[1], lapMs[2], lapMs[3]);
+  }
+#endif
   return true;
 }
 

@@ -5,6 +5,7 @@
 #include "trace_dev.cu"
 #include "internal.h"
 #include <algorithm>
+#include <cstdio>
 #include <cuda_runtime.h>
 
 namespace daylight {
@@ -33,5 +34,22 @@ bool cuda_rt_launch(int prog, size_t nx, size_t ny, std::string& err) {
   if (e != cudaSuccess) { err = std::string("ray tracing kernel: ") + cudaGetErrorString(e); return false; }
   return true;
 }
+
+#ifdef DAYLIGHT_RT_STATS
+// The counters of rt_cuda.cuh so far, a line per raygen and ray mode that traced: "info: rt-stats bits occlude rays=.. ..".
+void cuda_rt_stats_print() {
+  static const char* const prog[kStProgs] = {"bits", "bytes", "view", "bounce"};
+  static const char* const mode[3] = {"occlude", "transmit", "closest"};
+  static unsigned long long s[kStProgs][3][kStN];
+  if (cudaMemcpyFromSymbol(s, rt_stat, sizeof s) != cudaSuccess) return;
+  for (int p = 0; p < kStProgs; ++p)
+    for (int m = 0; m < 3; ++m) {
+      if (!s[p][m][kStRays]) continue;
+      std::fprintf(stderr, "info: rt-stats %s %s", prog[p], mode[m]);
+      for (int k = 0; k < kStN; ++k) std::fprintf(stderr, " %s=%llu", kStName[k], s[p][m][k]);
+      std::fprintf(stderr, "\n");
+    }
+}
+#endif
 
 }  // namespace daylight

@@ -22,7 +22,10 @@ error decides may differ: per file at most 1e-4 of the bits / classes (bits.npy,
 2e-3 of their sum (sum |diff| / sum |golden|: one ray of the box fixture that grazes an edge moves its sensor's numbers
 by about 1 %, and with --on vertices 23 of its 121 sensors lie in the planes of the box's sides: 1.2e-3); text files
 token by token, at most 0.2 % of the numbers off by more than 1e-4 relative (+1e-6).
-compare.py and views.py hold both backends to Radiance; this shows how far they are from each other."""
+compare.py and views.py hold both backends to Radiance; this shows how far they are from each other.
+--gold DIR: another golden directory. With DAYLIGHT_BACKEND=cuda set, `record --gold _out/golden_cuda` keeps the CUDA
+backend's bytes and `check --gold _out/golden_cuda` holds a change of its tracer to them (a change meant to give the
+same rays the same answers)."""
 import argparse
 import json
 import os
@@ -224,7 +227,10 @@ def main():
     ap.add_argument('--views-exe', help='views.exe for the views cases (default: beside --exe)')
     ap.add_argument('--views', action='store_true', help='only the views cases (record: replaces _out/golden/views/ alone)')
     ap.add_argument('--force', action='store_true', help='record: replace existing goldens')
+    ap.add_argument('--gold', help='the golden directory (default _out/golden); e.g. a CUDA backend baseline, see above')
     a = ap.parse_args()
+    global GOLD
+    GOLD = Path(a.gold).resolve() if a.gold else GOLD
     exe = Path(a.exe).resolve()
     vexe = Path(a.views_exe).resolve() if a.views_exe else exe.parent / 'views.exe'
     if not exe.exists():

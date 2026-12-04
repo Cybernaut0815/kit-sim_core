@@ -712,6 +712,9 @@ static bool run_daylight(const std::vector<SimulationMeshView>& meshes, const We
                    st.gasBytes / 1048576.0, st.buildMs, st.launches, static_cast<double>(st.rays), st.traceMs,
                    st.traceMs > 0 ? static_cast<double>(st.rays) / st.traceMs / 1e6 : 0.0);
       std::fprintf(stderr, "info: longest launch %.0f ms\n", st.maxLaunchMs);
+#ifdef DAYLIGHT_RT_STATS
+      cuda_rt_stats_print();
+#endif
       if (st.buildOutputBytes)
         std::fprintf(stderr, "info: GAS build temp %.1f MB, uncompacted %.1f MB, chunk cap %.0f MB\n", st.buildTempBytes / 1048576.0,
                      st.buildOutputBytes / 1048576.0, chunkBytes / 1048576.0);

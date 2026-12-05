@@ -120,7 +120,7 @@ struct Result {
   std::vector<std::string> columns;                      // e.g. "radiation_front", "sunhours_front"
   std::vector<std::pair<std::string, size_t>> ranges;    // (mesh name, element count) in input order
   double durationHours = 0;
-  size_t nSky = 0, nSun = 0;                             // directions: [sky nSky | ground nSky (mirrored) | sun nSun]
+  size_t nSky = 0, nSun = 0;                             // directions: [sky nSky | ground nSky (mirrored) | sun nSun]; nSun: the suns up, traced or not
   bool sceneReused = false;                              // a resident scene (Options::sceneKey) served the run, no rebuild
   RunStats stats;
 };

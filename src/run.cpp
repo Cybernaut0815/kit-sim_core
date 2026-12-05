@@ -351,8 +351,8 @@ static bool run_daylight(const std::vector<SimulationMeshView>& meshes, const We
   std::vector<int> sunStep;                      // step index per sun direction
   for (size_t t = 0; t < T; ++t)
     if (suns[t].up) { D.push_back(suns[t].vec); sunStep.push_back(static_cast<int>(t)); }
-  const size_t nSun = sunStep.size();
-  const size_t nDir = D.size();
+  size_t nSun = sunStep.size();   // the suns up; fewer once those without weight are dropped (below)
+  size_t nDir = D.size();
   out.nSky = nSky; out.nSun = nSun;
 
   // ---- sky model per step ----------------------------------------------------------------------------------------
@@ -518,6 +518,23 @@ static bool run_daylight(const std::vector<SimulationMeshView>& meshes, const We
       }
     if (!ladybug && wantSun)
       for (size_t j = 0; j < nSun; ++j) W[sun0 + j] = static_cast<float>(vis ? sunVis[j] : sunRad[j]);
+  }
+  // A sun no quantity weighs is not traced: one behind clouds for the whole step (830 of the 4430 a Boston year has up),
+  // every sun where only diffuse light is asked for, or in ladybug mode without sun hours (its sun is in the patches).
+  // Each of its terms added exactly 0 to a sensor's sum, so the sums keep their bits where the other suns keep their
+  // order (OptiX; the CUDA backend's order by time of day, below, is that of the suns left). Result::nSun stays the
+  // count of suns up. Not with a series or a dump: their columns and bits are the whole table's.
+  if (!series && opt.dumpBitsPath.empty()) {
+    size_t n = 0;
+    for (size_t j = 0; j < nSun; ++j) {
+      if (std::none_of(Wq.begin(), Wq.end(), [&](const std::vector<float>& W) { return W[sun0 + j] != 0.f; })) continue;
+      D[sun0 + n] = D[sun0 + j]; sunStep[n] = sunStep[j]; sunRad[n] = sunRad[j]; sunVis[n] = sunVis[j];
+      for (std::vector<float>& W : Wq) W[sun0 + n] = W[sun0 + j];
+      ++n;
+    }
+    nSun = n; nDir = sun0 + n;
+    D.resize(nDir); sunStep.resize(n); sunRad.resize(n); sunVis.resize(n); Wg.resize(nDir);
+    for (std::vector<float>& W : Wq) W.resize(nDir);
   }
   // reflected light: radiance per gpu_bounce bin (0 ground, 1 + p sky + the sun binned), no cosine (the rows hold it);
   // radiation / diffuse / irradiance radiometric, illuminance visible, direct and sun hours none

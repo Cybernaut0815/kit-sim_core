@@ -276,6 +276,15 @@ tighter than sorted ones, and sorted all the same they ran 12-16 % slower on CUD
 +0.3 %) and the city's facades (+0.5 / -0.7 %; sorted, the city gained 10 % on CUDA: the test knows positions only). By
 Morton code alone the city was 21 % slower: neighbours in space, across a street, face each other.
 
+**Suns nothing weighs, on both backends.** A sun enters a quantity by a weight: its step's direct radiation or
+illuminance, or the step's length for the sun hours. Where every requested quantity gives it 0 it added exactly 0 to
+each sum, and it is no longer traced: an hour under cloud (830 of the 4430 suns a Boston year has up), every sun of a
+run for diffuse light, every sun in ladybug mode without sun hours. A run that asks for radiation alone (the CLI's
+default; the city above: 0.74 -> 0.61 G rays) takes 18 % less time on CUDA and 15 % on OptiX; runs with the sun hours,
+as the bench and the app ask for, trace every sun as before. A series or a dump keeps all suns (their columns and
+bits are the whole table's). The results of both backends keep their bytes (the goldens); `Result::nSun` and the
+manifest still count the suns up.
+
 **Counting instead of timing.** `cmake --preset vs2022-stats && cmake --build --preset release-stats` builds the CUDA
 tracer with counters into `build-stats/` (`DAYLIGHT_RT_STATS`; slow, never shipped): `-v` then prints, per ray program
 and ray mode, the rays, nodes fetched, leaves, triangle tests and what the blocker saved or could have, and every

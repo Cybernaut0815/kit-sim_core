@@ -199,7 +199,7 @@ as such (built under other names, or the name now on another `SimulationMesh`), 
 | `f32` | with `f32Columns`: C x N float32, column-major, and `values` stays empty (half the memory) |
 | `columns` | daylight: `<quantity>_<side>` in `quantities` order, sides inner (`radiation_front`, `sunhours_back`); views: the shares `sky`, `ground`, `obstruction`, `obstruction_total` (all that is not sky) and one per group, then `glazing`, `volume` or `area`, `distance`, `distance_min`, `<g>_distance`, `<g>_distance_min`, `reach_<D>` (as `distance` and the flags select), each `_<side>` |
 | `ranges` | (mesh name, rows) per sensor mesh in input order: the manifest's `meshes` |
-| `durationHours`, `nSky`, `nSun` | daylight: the hours evaluated and the directions traced; views: 0 |
+| `durationHours`, `nSky`, `nSun` | daylight: the hours evaluated, the sky directions and the suns up (a sun no requested quantity weighs is not traced, unless a series or a dump is written); views: 0 |
 | `sceneReused` | a resident scene served the run |
 | `stats` | `RunStats`: milliseconds of prep, sky, build, trace, reduce, bounce; rays (views: sensors x rays per sensor), launches, GAS bytes |
 

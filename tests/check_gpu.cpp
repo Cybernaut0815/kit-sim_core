@@ -911,6 +911,18 @@ int check_gpu(const char* testsDir) {
     CHECK(st.stats.rays == sensorsDone * directions);
     CHECK(progress.load() == 1.0);
 
+    // a sun no requested quantity weighs is not traced: diffuse alone sends the sky's and the ground's rays only, and
+    // its column is the one it has beside the sun hours (whose suns all count)
+    Options odif = ov, osun = ov;
+    odif.quantities = {Quantity::Diffuse};
+    osun.quantities = {Quantity::Diffuse, Quantity::SunHours};
+    Result rdif, rsun;
+    CHECK(run(meshes, &cs, odif, rdif, e2) && run(meshes, &cs, osun, rsun, e2));
+    CHECK(rdif.nSun > 0 && rdif.nSun == rsun.nSun && rdif.stats.rays > 0 && rdif.stats.rays * (2 * rsun.nSky + rsun.nSun) == rsun.stats.rays * (2 * rsun.nSky));
+    bool sameDiffuse = rdif.values.size() * 2 == rsun.values.size();
+    for (size_t e = 0; sameDiffuse && e < rdif.values.size(); ++e) sameDiffuse = rdif.values[e] == rsun.values[2 * e];
+    CHECK(sameDiffuse);
+
     // scene_acquire records the build order: each blocking mesh's triangles once the gaps of skipped faces are closed (a
     // collinear pentagon draws none of its 3); without rays it only looks the scene up
     SimulationMesh gap;

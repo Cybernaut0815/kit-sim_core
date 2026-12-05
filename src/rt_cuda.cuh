@@ -5,7 +5,7 @@
 //   is: rays through a shared edge or vertex hit at least one of its triangles (no leaks between them); the edge
 //   functions rounded per operation (no fma contraction under --use_fast_math), so a shared edge's two functions are
 //   exact negatives; zero ones recomputed in double. Front face = the vertices wind counterclockwise seen from the ray
-//   origin (det > 0), as OptiX's.
+//   origin (det > 0, or < 0 for a ray whose frame is mirrored: Ray::flip), as OptiX's.
 // - any-hit (a ray with any-hit on meeting a kTriTranslucent triangle): transmit() once per crossing, the crossing
 //   ignored; a ray exactly through an edge two translucent triangles share crosses once: the edge counts for the
 //   triangle that runs it from its lexicographically smaller vertex (consistently wound neighbours run it oppositely).
@@ -102,24 +102,26 @@ struct Blocker {
 namespace rt {
 
 static __forceinline__ __device__ float comp(float3 v, int k) { return k == 0 ? v.x : k == 1 ? v.y : v.z; }
+static __forceinline__ __device__ float comp1(float3 v, int k) { return k == 0 ? v.y : k == 1 ? v.z : v.x; }   // the axis after k, cyclic
+static __forceinline__ __device__ float comp2(float3 v, int k) { return k == 0 ? v.z : k == 1 ? v.x : v.y; }   // and the one before k
 static __forceinline__ __device__ float safe_rcp(float x) { return __frcp_rn(fabsf(x) > 1e-20f ? x : copysignf(1e-20f, x)); }
 static __forceinline__ __device__ bool lex_less(float3 a, float3 b) { return a.x != b.x ? a.x < b.x : a.y != b.y ? a.y < b.y : a.z < b.z; }
 
-// Per ray: the box slabs' reciprocals and the shear of the watertight test (kz the dominant axis, kx / ky swapped when
-// d[kz] < 0 so the winding keeps its sign).
+// Per ray: the box slabs' reciprocals and the shear of the watertight test: kz the dominant axis, x and y the two after
+// it in cyclic order. Where d[kz] < 0 that frame is mirrored (flip): Woop et al. swap x and y there, which negates the
+// three edge functions exactly and nothing else, so tri() turns the face instead and saves the swap's selects.
 struct Ray {
   float3 o, d, inv;
-  int kx, ky, kz;
+  int kz;
+  bool flip;
   float Sx, Sy, Sz;
   __forceinline__ __device__ Ray(float3 o_, float3 d_) : o(o_), d(d_) {
     inv = make_float3(safe_rcp(d.x), safe_rcp(d.y), safe_rcp(d.z));
     const float ax = fabsf(d.x), ay = fabsf(d.y), az = fabsf(d.z);
     kz = ax > ay ? (ax > az ? 0 : 2) : (ay > az ? 1 : 2);
-    kx = kz == 2 ? 0 : kz + 1;
-    ky = kx == 2 ? 0 : kx + 1;
     const float dz = comp(d, kz);
-    if (dz < 0.f) { const int t = kx; kx = ky; ky = t; }
-    Sx = __fdiv_rn(comp(d, kx), dz); Sy = __fdiv_rn(comp(d, ky), dz); Sz = __fdiv_rn(1.f, dz);
+    flip = dz < 0.f;
+    Sx = __fdiv_rn(comp1(d, kz), dz); Sy = __fdiv_rn(comp2(d, kz), dz); Sz = __frcp_rn(dz);
   }
   // Entry t of the box [lo, hi] when the ray meets it within [t0, t1], else +inf. (lo - o) x inv: exact 0 where the
   // origin lies on a face, so axis-parallel rays (the zenith) keep the faces they start on.
@@ -134,31 +136,38 @@ struct Ray {
 };
 
 // Watertight test of the triangle v[3] (relative to the origin). U, V, W: the edge functions of v1v2, v2v0, v0v1;
-// det = their sum (> 0: front face). False: no hit (or degenerate, or culled); else t (unchecked against the ray's
-// range) and the barycentrics of v1, v2. own: the zero edges (exactly through an edge) belong to this triangle.
+// det = their sum (> 0: front face; < 0 where the ray is flipped). False: no hit (or degenerate, or culled); else t
+// (unchecked against the ray's range) and the barycentrics of v1, v2. own: the zero edges (exactly through an edge)
+// belong to this triangle.
 static __forceinline__ __device__ bool tri(const Ray& r, const float3 v[3], bool cull, float& t, float& b1, float& b2, bool& front, bool& own) {
   const float3 A = make_float3(v[0].x - r.o.x, v[0].y - r.o.y, v[0].z - r.o.z);
   const float3 B = make_float3(v[1].x - r.o.x, v[1].y - r.o.y, v[1].z - r.o.z);
   const float3 C = make_float3(v[2].x - r.o.x, v[2].y - r.o.y, v[2].z - r.o.z);
   const float Akz = comp(A, r.kz), Bkz = comp(B, r.kz), Ckz = comp(C, r.kz);
-  const float Ax = comp(A, r.kx) - r.Sx * Akz, Ay = comp(A, r.ky) - r.Sy * Akz;
-  const float Bx = comp(B, r.kx) - r.Sx * Bkz, By = comp(B, r.ky) - r.Sy * Bkz;
-  const float Cx = comp(C, r.kx) - r.Sx * Ckz, Cy = comp(C, r.ky) - r.Sy * Ckz;
+  const float Ax = comp1(A, r.kz) - r.Sx * Akz, Ay = comp2(A, r.kz) - r.Sy * Akz;
+  const float Bx = comp1(B, r.kz) - r.Sx * Bkz, By = comp2(B, r.kz) - r.Sy * Bkz;
+  const float Cx = comp1(C, r.kz) - r.Sx * Ckz, Cy = comp2(C, r.kz) - r.Sy * Ckz;
   float U = __fsub_rn(__fmul_rn(Cx, By), __fmul_rn(Cy, Bx));
   float V = __fsub_rn(__fmul_rn(Ax, Cy), __fmul_rn(Ay, Cx));
   float W = __fsub_rn(__fmul_rn(Bx, Ay), __fmul_rn(By, Ax));
   if (U == 0.f || V == 0.f || W == 0.f) {   // on an edge in float: decide in double (the products exact)
-    U = float(double(Cx) * double(By) - double(Cy) * double(Bx));
-    V = float(double(Ax) * double(Cy) - double(Ay) * double(Cx));
-    W = float(double(Bx) * double(Ay) - double(By) * double(Ax));
+    // A flipped ray's are the swapped frame's, negated, and computed that way: a difference of exactly 0 is +0 either
+    // way round and has to come out -0 here, or a zero barycentric changes its sign against the swap. (The frame is
+    // chosen in float, not by negating the doubles: that form cost the walk's kernels 7 to 13 registers each.)
+    const bool f = r.flip;
+    const float ax = f ? Ay : Ax, ay = f ? Ax : Ay, bx = f ? By : Bx, by = f ? Bx : By, cx = f ? Cy : Cx, cy = f ? Cx : Cy;
+    U = float(double(cx) * double(by) - double(cy) * double(bx));
+    V = float(double(ax) * double(cy) - double(ay) * double(cx));
+    W = float(double(bx) * double(ay) - double(by) * double(ax));
+    if (f) { U = -U; V = -V; W = -W; }
   }
   if ((U < 0.f || V < 0.f || W < 0.f) && (U > 0.f || V > 0.f || W > 0.f)) return false;
   const float det = U + V + W;
-  if (det == 0.f || (cull && det < 0.f)) return false;
+  if (det == 0.f || (cull && (det < 0.f) != r.flip)) return false;
   const float T = U * (r.Sz * Akz) + V * (r.Sz * Bkz) + W * (r.Sz * Ckz);
   t = __fdiv_rn(T, det);
   b1 = __fdiv_rn(V, det); b2 = __fdiv_rn(W, det);
-  front = det > 0.f;
+  front = (det > 0.f) != r.flip;
   own = (U != 0.f || lex_less(v[1], v[2])) && (V != 0.f || lex_less(v[2], v[0])) && (W != 0.f || lex_less(v[0], v[1]));
   return true;
 }

@@ -211,6 +211,14 @@ What the traversal owes its speed to, each measured on the cases above against t
   unsplit tree, all grazing an edge).
 - **The ray mode fixed per call** (first hit or closest, known where the ray is cast): each kernel compiles the one
   loop it needs.
+- **The triangle test's frame mirrored, not swapped** (fourth round). The watertight test shears a triangle into a
+  frame along the ray's largest direction component; Woop, Benthin & Wald swap the frame's other two axes where that
+  component is negative, so that the winding keeps its sign. The swap negates the test's three edge functions exactly
+  and changes nothing else, so the two axes are taken in cyclic order always and the face is turned instead
+  (`Ray::flip`): some ten instructions fewer a triangle, and the kernels need fewer registers (reflected light
+  91 -> 80, byte mode 82 -> 79). Byte mode 14 % less time, the city 6 %, the box soup 3 %, the bridge 2.5 %, reflected
+  light 1.6 %, views the same; the 47 goldens' bytes as before, on an edge too (a ray exactly through one takes the
+  swapped frame's numbers, negated).
 - **The blocker.** A thread's 32 rays are neighbouring directions from one point, which a near or large occluder
   blocks in runs: a first-hit ray tests the opaque triangle that blocked the thread's ray before, and only walks the
   tree when that one lets it pass. The box soup: 0.3 M triangles 1.03 -> 0.54 s, 3 M 15.8 -> 5.5 s, 12 M 28.2 -> 8.9 s,

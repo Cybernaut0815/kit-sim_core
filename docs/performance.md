@@ -314,8 +314,18 @@ tested in the turn that reaches the leaf: no change. Spatial splits while buildi
 together: the bridge's rays visit 36-38 nodes and test 22-26 triangles each in every one of these trees, and take the
 same time. In the fourth round, on the triangle turn: a closest-hit walk that carries the nearest triangle's index and
 sets the hit's address and distance once at its end (a register less in the views kernel; views, reflected light and
-the soups within 2 %); the scene's header in one load (every case within 2 %). Not tried: a launch per
-direction word with the
+the soups within 2 %); the scene's header in one load (every case within 2 %); all of the SM's cache as L1
+(`cudaSharedmemCarveoutMaxL1`: no change in six rounds); on the bridge, by the counts, a larger share of split
+references (tinybvh's presplit budget 0.6 / 1 / 2 / 4 instead of 0.3: 1.3 / 1.5 / 2.0 / 2.9 times the triangles'
+count in references, triangle tests a ray 19.0 -> 18.1 / 17.6 / 16.4 / 16.8, nodes a ray 33.3 throughout; turned 45
+degrees 13.3 -> 12.8 / 12.4 / 12.1 / 11.7), tinybvh's full-sweep SAH (5 % fewer nodes, 4 % fewer triangle tests; with
+budget 1 5 % and 12 %, the build 3 to 4 times as long) and its other top-tree builders (no fewer of either): none reached
+the 15 % fewer triangle tests set beforehand for a change of the tree. One thing did gain and is not shipped: the
+thread scheduling of the GPUs before Volta, which a module built with `--generate-code=arch=compute_60,code=sm_75`
+asks for. The views kernel's instructions are the same to the last one and so are all results; views take 5 % less
+time and 11 % at 10 M triangles, every other case stays within about 1 % (the bridge, the city, byte mode, reflected
+light). It hangs on a compile target from before Turing, and no other GPU was measured with it. Not tried: a launch
+per direction word with the
 blocker kept per sensor between launches (every word would start with a guess, with one word's directions in flight),
 a GPU builder for the build time, the stack in shared memory.
 

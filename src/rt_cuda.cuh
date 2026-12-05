@@ -51,7 +51,11 @@
 //   In a fourth round, on the triangle turn: a closest-hit walk carrying the nearest triangle's index, the hit's
 //   address and distance set once at its end (a register less in the views kernel), and the scene's header in one
 //   load: each within 2 % on every case. The shear held in registers (Ray) before the frame was mirrored: 3 to 7
-//   registers more a kernel and no gain (a bridge 2 % slower); after it, one register in one kernel.
+//   registers more a kernel and no gain (a bridge 2 % slower); after it, one register in one kernel. The SM's cache
+//   all L1: no change. That bridge's tree with more split references (tinybvh's presplit budget 0.6 to 4: triangles a
+//   ray 19.0 -> 16.4 at best, at twice the references, nodes the same) or by full-sweep SAH (5 % fewer nodes, 4 % fewer
+//   triangles): under the 15 % asked of a tree change. The thread scheduling of before Volta (the module built for
+//   compute_60, the same instructions): views 5-11 % faster, nothing else moves; a build target, not taken.
 // - first-hit rays test the triangle that blocked the thread's ray before, first (Blocker, rt::trace).
 #include "bvh.h"
 

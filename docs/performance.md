@@ -258,8 +258,9 @@ What the traversal owes its speed to, each measured on the cases above against t
 **Sensor order, on both backends.** A warp traces 32 neighbours of the sensor array, and pays where they lie far
 apart or face different ways: they cull different directions and walk different nodes. `run.cpp` sorts a block of
 consecutive sensors (2^18, or a default chunk's where that is fewer) by the cube face its normals point to, then by
-the Morton code of the positions, where that halves the median box diagonal of the block's warps at least, and writes
-every result back to its sensor's row (the goldens stay byte for byte). The blocks are those of the whole sensor
+the Morton code of the positions, where that halves the median box diagonal of the block's warps at least, or where
+it takes a quarter of the cube faces a warp's sensors look to away and leaves that diagonal within twice the given
+one, and writes every result back to its sensor's row (the goldens stay byte for byte). The blocks are those of the whole sensor
 array, whatever the chunks are: the order on the device, from which the CUDA backend's reflected light takes its
 warps, does not depend on the chunking, and no number does. (A block is as large as a default chunk of the run, which
 a series makes smaller: the same model with `--timeseries` may be sorted in other blocks, and the CUDA backend's
@@ -270,10 +271,15 @@ sorted blocks and write each row at its place in the file, which then has to be 
 CUDA / OptiX time, the same exe with and without the sort: sensors in no order, the closed shells of `leak.py`,
 48 / 37 % less (the sphere) and 43 / 19 % (the box), 200,000 shuffled faces of bhs.usd 35 / 32 %; the bench's grid,
 given row by row, 11 / 4-8 %, its byte mode 13 / 5 %, its reflected light 10 / 13 % (OptiX with 1 M sensors among
-12 M triangles: 13 %, byte mode 19 %). A
-model's own face order stays where it is the tighter one: the same faces of bhs.usd in mesh order have warps 5 times
-tighter than sorted ones, and sorted all the same they ran 12-16 % slower on CUDA; the test leaves them (-0.3 /
-+0.3 %) and the city's facades (+0.5 / -0.7 %; sorted, the city gained 10 % on CUDA: the test knows positions only). By
+12 M triangles: 13 %, byte mode 19 %). The faces came into the test in the fourth round: a warp whose sensors look
+to several cube faces has most of its lanes idle for any one direction, however close they lie. CUDA / OptiX time
+against the test by diagonals alone: the city's facades in mesh order (2 faces a warp) 11 / 5 % less; both sides of
+every element, front and back side by side (`--sides both`: the city 22 / 21 %, the bench's grid 28 / 29 %, the
+bridge 17 % on CUDA); sensors in Morton order inside the closed shells (6 faces a warp: the sphere 7 / 8 %, the
+room the same to 3 % more on CUDA). A
+model's own face order stays where it is much the tighter one: the same faces of bhs.usd in mesh order have warps 4.7
+times tighter than sorted ones, and sorted all the same they ran 11-16 % slower on CUDA; the test leaves them (-0.1 %
+on CUDA). Between twice the diagonal (sorted wins) and 4.7 times (it loses) nothing was measured. By
 Morton code alone the city was 21 % slower: neighbours in space, across a street, face each other.
 
 **Suns nothing weighs, on both backends.** A sun enters a quantity by a weight: its step's direct radiation or

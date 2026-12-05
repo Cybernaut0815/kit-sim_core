@@ -664,9 +664,15 @@ static bool run_daylight(const std::vector<SimulationMeshView>& meshes, const We
   // default Options::chunkBytes holds, where that is fewer) is sorted by the
   // cube face its normals point to, then by the Morton code of the positions, where that makes its warps tighter: their
   // median box diagonal half as long, at least. Sensors in no order take that (closed shells: 1.7-1.9 x faster on the CUDA
-  // backend, 1.2-1.6 x on OptiX; 200,000 shuffled faces of bhs.usd 35 % less), and grids given row by row (10 %). A
-  // model's own face order stays where it is the tighter one: its warps are a few faces of one element (the same faces
-  // of bhs.usd in mesh order: 5 x tighter than sorted, and 12 % slower when sorted all the same).
+  // backend, 1.2-1.6 x on OptiX; 200,000 shuffled faces of bhs.usd 35 % less), and grids given row by row (10 %).
+  // Or where it makes them face fewer ways: a warp whose sensors look to several cube faces has most of its lanes idle
+  // for any one direction. A block is also sorted where that takes a quarter of its warps' faces away and leaves their
+  // median diagonal within twice the given one: facades in mesh order (a city of boxes: 2 faces a warp, 8 % less time
+  // on CUDA, 3 % on OptiX), both sides of every element (front and back side by side: 18-29 % and 5-31 %), sensors in
+  // Morton order (6 faces a warp: up to 9 %).
+  // A model's own face order stays where it is much the tighter one: its warps are a few faces of one element (the
+  // same faces of bhs.usd in mesh order, 6 cube faces a warp: 4.7 x tighter than sorted, and 12 % slower when sorted
+  // all the same).
   // place[k] = the sensor at place k of the device arrays. Every result goes back to its sensor's row and the reflected
   // light is seeded by the sensor (gpu_set_scene's ids). The CUDA backend's reflected light adds a sensor's samples up
   // in an order that hangs on its place (rt_sample: last float bits), so the blocks are those of the whole array,
@@ -676,9 +682,8 @@ static bool run_daylight(const std::vector<SimulationMeshView>& meshes, const We
   // start at whole warps, which rt_sample's order is made for; smaller ones, of a smaller Options::chunkBytes or a GPU
   // short of memory, end inside the blocks.
   // ponytail: each block alone (millions of sensors in no order end up less tight than a sort of them all would
-  // leave them), 10 Morton bits per axis of its extent, and the test knows positions only: facades in mesh order stay,
-  // though sorting them by face gained 10 % on a city of boxes, and so does a grid with --sides both (front and back of
-  // an element side by side: 16 points to a warp); weigh a warp's faces in if such runs matter
+  // leave them), 10 Morton bits per axis of its extent, and two thresholds from nine models: between a diagonal of 1.7
+  // times (sorted wins) and 4.7 times (it loses) nothing was measured
   const size_t kBlock = std::clamp((Options().chunkBytes / perSensor) & ~size_t(31), size_t(32), size_t(1) << 18);
   size_t ncMax = std::max<size_t>(1, chunkBytes / perSensor);
   if (ncMax >= kBlock) ncMax -= ncMax % kBlock;
@@ -704,13 +709,24 @@ static bool run_daylight(const std::vector<SimulationMeshView>& meshes, const We
         return (v | v << 2) & 0x09249249u;
       };
       std::vector<uint64_t> code(n);   // (face 3 bits, Morton code 30, place in the block 31): ties in the given order
+      std::vector<uint8_t> faceOf(n);
       for (size_t i = 0; i < n; ++i) {
         const float3 p = sens.p[a + i], nr = sens.n[a + i];
         const float ax = std::fabs(nr.x), ay = std::fabs(nr.y), az = std::fabs(nr.z);
         const uint64_t face = ax >= ay && ax >= az ? (nr.x < 0.f ? 1u : 0u) : ay >= az ? (nr.y < 0.f ? 3u : 2u) : (nr.z < 0.f ? 5u : 4u);
+        faceOf[i] = static_cast<uint8_t>(face);
         code[i] = (face << 30 | spread((p.x - lo.x) * q) | spread((p.y - lo.y) * q) << 1 | spread((p.z - lo.z) * q) << 2) << 31 | i;
       }
       std::sort(code.begin(), code.end());
+      const auto faces = [&](bool bySort) {   // the cube faces a warp's sensors look to, summed over the warps
+        size_t sum = 0;
+        for (size_t w = 0; w < nW; ++w) {
+          unsigned seen = 0;
+          for (size_t k = w * 32; k < w * 32 + 32; ++k) seen |= 1u << faceOf[bySort ? static_cast<size_t>(code[k] & 0x7fffffffu) : k];
+          for (; seen; seen &= seen - 1) ++sum;
+        }
+        return sum;
+      };
       std::vector<float> d(nW);
       const auto median = [&](bool bySort) {   // of the warps' squared box diagonals
         for (size_t w = 0; w < nW; ++w) {
@@ -725,7 +741,9 @@ static bool run_daylight(const std::vector<SimulationMeshView>& meshes, const We
         std::nth_element(d.begin(), d.begin() + static_cast<ptrdiff_t>(nW / 2), d.end());
         return d[nW / 2];
       };
-      sorted[bi] = nW > 0 && median(true) <= 0.25f * median(false);   // half the diagonal
+      const float dSort = nW ? median(true) : 0.f, dGiven = nW ? median(false) : 0.f;
+      sorted[bi] = nW > 0 && (dSort <= 0.25f * dGiven ||   // half the diagonal
+                              (4 * faces(true) <= 3 * faces(false) && dSort <= 4.f * dGiven));   // or fewer faces, at twice at most
       for (size_t k = 0; k < n; ++k) place[a + k] = static_cast<uint32_t>(a + (sorted[bi] ? static_cast<size_t>(code[k] & 0x7fffffffu) : k));
       if (!sorted[bi]) return;
       std::vector<float3> t(n);   // the block's points, then its normals, into their places

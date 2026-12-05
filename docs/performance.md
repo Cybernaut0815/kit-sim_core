@@ -164,6 +164,12 @@ model's own faces do worse than the bench where the sky's rays outnumber the sun
 less, byte mode 63-67 %, the closed shells 55-60 %, the city 35 %, reflected light 20 %, views unchanged; OptiX gained
 by the sensor order alone (below).
 
+The table is the second round's. The third round's step loop (below) takes more off the CUDA column, measured CUDA
+against CUDA; the ratios were not taken again at the table's clock. On 2026-12-05, with the clock held at 960 MHz
+(which OptiX's runs of a fifth of a second barely feel, and CUDA's do), they read 0.66 and 0.92 (the soups of 0.3 M and
+3 M), 2.1 (the city), 3.3 / 2.8 (the closed shells), 4.9 (reflected light) and 4.6 (views): as in the table, the
+tracer's gain and the clock's loss cancelling.
+
 The scene costs more memory and a host-side build: at 12 M triangles 981 MB (48 bytes a triangle, 64 a node) against
 OptiX's 596 MB, built in 3.8-4.3 s against 0.44-0.48 s; bhs.usd (17.2 M triangles, `validate/big.py`) 1266 MB against
 357 MB, 3.0-6.0 s against 0.22-0.27 s.
@@ -179,7 +185,11 @@ What the traversal owes its speed to, each measured on the cases above against t
   a leaf of two triangles wait for the largest leaf in its warp, and the third round's model has leaves of 208 (the
   bridge, below). CUDA time against while-while in the same session: the bridge 32 % less, the tessellated sphere
   30 %, the closed room 18 %, the box soup 15 % (0.3 M triangles) and 9 % (3 M), reflected light 14 %, byte mode 5 %,
-  the city 2 %.
+  the city the same (-2 to +0.2 %). With the GPU's clock held at 960 MHz by its temperature the gains grow (the sphere
+  43 %, the room 41 %, the soup 17 %, reflected light 14 %) and the city is 9 % slower, four rounds alike: its warps
+  walk together, which the nested loops did in fewer instructions, and a slow clock shows instructions where a fast
+  one shows memory. More node steps a turn (3 or 8, then a triangle) left the sphere's gain and made the city 12-14 %
+  slower.
 - **Thin triangles split before the build.** A long thin triangle across the axes has a box thousands of times its
   size, and every ray through that box walks down to it. tinybvh's presplit (Karras & Aila 2013, section 5) cuts such
   triangles' boxes into pieces before the build, at most 30 % more references, handed out by box area less triangle

@@ -18,8 +18,10 @@
 //   One loop, a step a turn (a node, or a leaf's next triangle): a warp's 32 rays are each on their own way, and none
 //   waits for another's way down or another's leaf. The two nested loops of Aila & Laine 2009 (nodes until every lane
 //   is at a leaf, then the leaves) made a lane at a leaf of two triangles wait for the largest in the warp (a bridge's
-//   stay cables: 208 in one) and cost time on every case measured: a bridge with its sensors on it 32 %, a
-//   tessellated sphere 30 %, a room 18 %, a box soup 9-15 %, reflected light 14 %, byte mode 5 %, a city 2 %.
+//   stay cables: 208 in one) and cost time on every case measured but one: a bridge with its sensors on it 32 %, a
+//   tessellated sphere 30 %, a room 18 %, a box soup 9-15 %, reflected light 14 %, byte mode 5 %. A city, whose warps
+//   walk together, takes the same time at a full clock and 9 % more with the clock held at 960 MHz (where the others
+//   gain more: the sphere 43 %, the room 41 %); 3 or 8 node steps a turn before the triangle made it 12-14 % slower.
 //   Measured on an RTX 2060 and not kept: an 8-wide BVH, compressed (Ylitie et al. 2017: fewer nodes per ray, but
 //   unpacking them costs more than it saves; 39 % slower on a city of separate boxes, 1.9 x and 3.2 x slower than
 //   this loop at 3 M and 12 M triangles) or with float boxes (closest hits 2 x slower); a 64-register cap, a higher

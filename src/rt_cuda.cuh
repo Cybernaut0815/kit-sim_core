@@ -48,6 +48,10 @@
 //   pairs off a shared counter): the same bits 3.7 x slower, and 1.6 x slower with the idle lanes refilled every 8 or
 //   24 steps (box soups 1-6 % slower); the lanes of a warp are then on different directions and no longer go down
 //   the tree together. A leaf's first triangle in the turn that reaches the leaf: no change.
+//   In a fourth round, on the triangle turn: a closest-hit walk carrying the nearest triangle's index, the hit's
+//   address and distance set once at its end (a register less in the views kernel), and the scene's header in one
+//   load: each within 2 % on every case. The shear held in registers (Ray) before the frame was mirrored: 3 to 7
+//   registers more a kernel and no gain (a bridge 2 % slower); after it, one register in one kernel.
 // - first-hit rays test the triangle that blocked the thread's ray before, first (Blocker, rt::trace).
 #include "bvh.h"
 
@@ -122,6 +126,11 @@ struct Ray {
     const float dz = comp(d, kz);
     flip = dz < 0.f;
     Sx = __fdiv_rn(comp1(d, kz), dz); Sy = __fdiv_rn(comp2(d, kz), dz); Sz = __frcp_rn(dz);
+    // Kept in registers: left to itself the compiler computes the shear again in every triangle turn of rt::trace (its
+    // rematerialisation trades the three registers for two divisions a turn, a quarter of a missed triangle's work).
+    asm volatile("mov.f32 %0, %0;" : "+f"(Sx));
+    asm volatile("mov.f32 %0, %0;" : "+f"(Sy));
+    asm volatile("mov.f32 %0, %0;" : "+f"(Sz));
   }
   // Entry t of the box [lo, hi] when the ray meets it within [t0, t1], else +inf. (lo - o) x inv: exact 0 where the
   // origin lies on a face, so axis-parallel rays (the zenith) keep the faces they start on.

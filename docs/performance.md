@@ -219,6 +219,12 @@ What the traversal owes its speed to, each measured on the cases above against t
   91 -> 80, byte mode 82 -> 79). Byte mode 14 % less time, the city 6 %, the box soup 3 %, the bridge 2.5 %, reflected
   light 1.6 %, views the same; the 47 goldens' bytes as before, on an edge too (a ray exactly through one takes the
   swapped frame's numbers, negated).
+- **The ray's shear computed once** (fourth round). The compiler had moved the shear's two exact divisions out of the
+  ray's set-up into every triangle turn of the walk, to free their three registers over it (rematerialisation): a
+  quarter of a missed triangle test's instructions. A move through inline PTX, which the compiler does not look into,
+  keeps the values where they were computed: the bridge 3-5 % less time, the city 5 %, the tessellated sphere 4 %,
+  the others 0-3 %, for one register in the byte-mode kernel. The order mattered: before the frame was mirrored the
+  same move took 3 to 7 registers a kernel (views 72 -> 79, reflected light 91 -> 94) and gained nothing.
 - **The blocker.** A thread's 32 rays are neighbouring directions from one point, which a near or large occluder
   blocks in runs: a first-hit ray tests the opaque triangle that blocked the thread's ray before, and only walks the
   tree when that one lets it pass. The box soup: 0.3 M triangles 1.03 -> 0.54 s, 3 M 15.8 -> 5.5 s, 12 M 28.2 -> 8.9 s,
@@ -306,7 +312,10 @@ slower when the idle lanes only take new rays every 8 or 24 steps (the box soups
 are then on different directions, and what they shared going down the tree together is gone. A leaf's first triangle
 tested in the turn that reaches the leaf: no change. Spatial splits while building, the binned builder and both
 together: the bridge's rays visit 36-38 nodes and test 22-26 triangles each in every one of these trees, and take the
-same time. Not tried: a launch per direction word with the
+same time. In the fourth round, on the triangle turn: a closest-hit walk that carries the nearest triangle's index and
+sets the hit's address and distance once at its end (a register less in the views kernel; views, reflected light and
+the soups within 2 %); the scene's header in one load (every case within 2 %). Not tried: a launch per
+direction word with the
 blocker kept per sensor between launches (every word would start with a guess, with one word's directions in flight),
 a GPU builder for the build time, the stack in shared memory.
 

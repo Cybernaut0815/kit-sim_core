@@ -170,6 +170,22 @@ against CUDA; the ratios were not taken again at the table's clock. On 2026-12-0
 3 M), 2.1 (the city), 3.3 / 2.8 (the closed shells), 4.9 (reflected light) and 4.6 (views): as in the table, the
 tracer's gain and the clock's loss cancelling.
 
+The fourth round (the triangle test, the suns nothing weighs, the sensor order by faces; all below), measured at its
+end against the tracer before it, both backends of each exe back to back, every run started with the GPU at 86 C or
+less (none had to be repeated for a clock under 700 MHz). The host's two steps act on both backends, so the ratio
+shows the tracer's part and the last column all of it:
+
+| case | CUDA time / OptiX time, before -> after | CUDA time |
+|---|---|---|
+| the box soups, 0.3 M / 3 M triangles | 0.78 -> 0.75 / 0.91 -> 0.88 | -14 % / -8 % |
+| byte mode | 0.88 -> 0.81 | -12 % |
+| the city (radiation alone) | 1.86 -> 1.77 | -30 % |
+| the closed shells, sphere / room | 3.10 -> 3.06 / 2.73 -> 2.57 | -18 % / -15 % |
+| reflected light | 6.0 -> 5.6 | -3 % |
+| views, 1 M / 10 M triangles | 5.0 -> 4.6 / 5.7 -> 5.0 | -7 % / -12 % |
+| the bridge / turned 45 degrees (OptiX's runs of 0.1 s spread widely) | 5.6 -> 5.8 / 5.7 -> 5.0 | -4 % / -7 % |
+| bhs.usd, a June day (`S1`) | 4.7 -> 3.9 | -18 % (14.8 -> 12.1 s) |
+
 The scene costs more memory and a host-side build: at 12 M triangles 981 MB (48 bytes a triangle, 64 a node) against
 OptiX's 596 MB, built in 3.8-4.3 s against 0.44-0.48 s; bhs.usd (17.2 M triangles, `validate/big.py`) 1266 MB against
 357 MB, 3.0-6.0 s against 0.22-0.27 s.
@@ -368,6 +384,24 @@ per direction word with the
 blocker kept per sensor between launches (every word would start with a guess, with one word's directions in flight),
 a GPU builder for the build time, the stack in shared memory.
 
+**Counted, not built.** Two counts of the fourth round, from counter builds that are not in the tree. *A leaf's
+bound.* A ray on the bridge enters 4.6 leaves and tests 19.0 triangles (turned 45 degrees: 3.5 and 13.3). 6 % of
+those leaves hold more than 8 triangles and 41 % of the tests (a stay cable's long triangles all span it and stay one
+leaf), and a ray hits a triangle in about 3 % of the leaves it enters. A box turned with the leaf (along its longest
+edge, in the plane of its largest triangle) would turn the ray away before 89 % of the tests in leaves of 3 to 16
+triangles and 67 % of those in larger ones (turned: 82-84 % and 77 %). A 14-, 18- or 26-plane bound of the leaf would
+do so before 32 / 48 / 53 % of all tests (turned: 28 / 30 / 36 %), and the triangles' own boxes before 16 %, so
+smaller leaves are no way out. One such box in front of every leaf of 3 triangles or more: 2.2 box tests a ray for
+11.7 triangle tests fewer (turned: 1.4 for 7.7; bhs.usd's June day: 0.8 for 2.7 of its 4.8). Counted in turns of a
+ray that is a fifth of the bridge's walk and a tenth of the building's (a warp takes as long as its slowest lane, so
+the time may follow by more or by less); the closed shells and the city have no such leaves.
+*A guess from the neighbour.* On bhs.usd's June day 48 % of the rays walk the tree. The triangle that blocked the
+same direction's ray from the first sensor of the warp blocks 21 % of those (26 % with the first blocked lane's,
+which no pass could know beforehand). In 14 % of a warp's steps no lane walks today; with the guess, and the first
+sensor left to a pass of its own, in 24 %, and the turns of a step's longest lane fall by 10 % against the same 31
+lanes without it, before that pass is paid for. On the bridge, the shells and the city the guess blocks 0.4-5 % of
+the walks. A design was to follow from 30 % of the steps: not met.
+
 **Launches.** Both backends share the sub-launch policy that keeps a launch well under the 2 s Windows TDR; `-v`
 prints the longest one (`info: longest launch N ms`). Two limits came with the CUDA backend, whose rays cost more: a
 byte-mode launch starts at 2^11 threads there (2^13 on OptiX), and the reflected-light pass, on both backends, first
@@ -407,6 +441,8 @@ Per walk the second round's tracer fetched 47 nodes and tested 92 triangles; 27 
 (a sensor on the model lies 29 levels deep), the same ones for a warp's 32 neighbours. What is left after the split,
 20 nodes off that way and 25 triangles a walk, each ray on its own, is what OptiX's hardware does 4 times as fast:
 59 % of the rays that leave a sensor's hemisphere end in the sky, and such a ray has to pass every box on its way.
+The fourth round's triangle test takes another 4 % off (7 % turned); what a box turned with each leaf could take off
+is counted above.
 
 **A building model.** bhs.usd (interiors, 17.2 M triangles, its faces the sensors in the mesh's order; `big.py`) is
 the hardest scene here for the CUDA backend, and the second round moved only its suns. Trace time OptiX / CUDA, with
@@ -423,7 +459,8 @@ with the final one where its clock is like it:
 A day's rays are nearly all sky rays from interior faces, each ending on a small triangle close by: the closed shells'
 case with a deeper tree, and the suns' order does nothing for them (no change within the runs' spread). Nor does the
 third round: the step loop traced the June day in 14.4 s at 1020 MHz and 15.3 s at 890 MHz, the second round's tracer
-back to back in 14.7 s at 920 MHz and 15.0 s at 900 MHz, OptiX in 3.5 s at 890 MHz. A year is
+back to back in 14.7 s at 920 MHz and 15.0 s at 900 MHz, OptiX in 3.5 s at 890 MHz. The fourth round's triangle test
+did: 14.8 -> 12.1 s back to back (OptiX 3.0-3.1 s beside it, 3.9 times). A year is
 94 % sun rays and took half the first round's time. The reflected light ran with the GPU at 92 C and the clock held
 down for all of its six minutes (OptiX's 20 s ended before the driver stepped in), so its ratio is not one of the
 tracers, and neither is its gain on the first round's run, which was held down further.

@@ -40,6 +40,10 @@ namespace daylight {
 // The presplit's budget: references over the triangles (tinybvh's default). A bridge's stay cables and deck strips
 // (0.2 % of its triangles held half of all box area) took 15 % more references.
 constexpr float kBvhSplit = 0.3f;
+// The split runs where a point of the model lies in this many empty boxes or more (empty_boxes). A bridge: 25, turned
+// 45 degrees 14 (triangle tests a ray 69 -> 19, 33 -> 12). A building of 17 M triangles: 3.1; split, it traced no
+// faster, took 1.5 s longer to build and 14 % more memory. A sphere 0.7, a room 0.3, box soups and a city 0.
+constexpr double kBvhBoxes = 8;
 
 bool bvh_splits(const std::vector<Slot>& slots) {
   return std::none_of(slots.begin(), slots.end(), [](const Slot& s) { return s.tau > 0.f; });
@@ -61,35 +65,48 @@ size_t bvh_bytes(size_t nTris, bool split) {   // a node and a triangle per refe
 
 static float bits(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
 
-// tinybvh's presplit hands a triangle a second piece where its priority (the cube root of: its box's longest side
-// squared x the box's half area less the triangle's area) is over 1 / kBvhSplit of the mean. Its pass over the
-// triangles is serial (0.65 s at 12 M, split or not), so it runs only where that holds for any: the same measure here,
-// on all cores (a tenth to spare, for tinybvh's own cube root).
-static bool thin(const Tris& t) {
-  const size_t N = t.i.size(), B = size_t(1) << 16, tasks = (N + B - 1) / B;
-  std::vector<double> sum(tasks);
-  std::vector<float> top(tasks);
+// How many empty boxes a point of the model lies in, on average: the triangle tests a ray that leaves a sensor there
+// cannot avoid in the tree as built, and a split can save. A triangle's box counts by the share of its surface that is
+// none of the triangle's (half the surface less twice the triangle): nothing for a triangle along the axes, whose box
+// is as flat as itself, nearly all for a stay cable's, in whose boxes a bridge's deck lies. Sampled: the middles of
+// 256 triangles' boxes against up to 2^18 triangles' boxes, both evenly through the scene's order (40 ms at 17 M).
+// ponytail: the points are the model's own, as sensors on its faces are; a scene whose sensors sit in a small part of
+// it is judged by the whole (measure at the sensors if such runs matter)
+static double empty_boxes(const Tris& t) {
+  const size_t N = t.i.size(), nP = std::min<size_t>(N, 256), step = (N + (size_t(1) << 18) - 1) >> 18, nB = (N + step - 1) / step;
+  const auto box = [&](size_t k, float3& lo, float3& hi) {   // -> its empty share
+    const float3 a = t.v[t.i[k].x], b = t.v[t.i[k].y], c = t.v[t.i[k].z];
+    lo = make_float3(std::min(a.x, std::min(b.x, c.x)), std::min(a.y, std::min(b.y, c.y)), std::min(a.z, std::min(b.z, c.z)));
+    hi = make_float3(std::max(a.x, std::max(b.x, c.x)), std::max(a.y, std::max(b.y, c.y)), std::max(a.z, std::max(b.z, c.z)));
+    const float ex = hi.x - lo.x, ey = hi.y - lo.y, ez = hi.z - lo.z, half = ex * ey + ey * ez + ez * ex;
+    const float ux = b.x - a.x, uy = b.y - a.y, uz = b.z - a.z, wx = c.x - a.x, wy = c.y - a.y, wz = c.z - a.z;
+    const float nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
+    return half > 0.f ? std::max(0.f, 1.f - std::sqrt(nx * nx + ny * ny + nz * nz) / half) : 0.f;
+  };
+  float3 pt[256];
+  for (size_t k = 0; k < nP; ++k) {
+    float3 lo, hi;
+    box((2 * k + 1) * N / (2 * nP), lo, hi);
+    pt[k] = make_float3(0.5f * (lo.x + hi.x), 0.5f * (lo.y + hi.y), 0.5f * (lo.z + hi.z));
+  }
+  const size_t B = size_t(1) << 12, tasks = (nB + B - 1) / B;
+  std::vector<double> in(tasks);
   par_for(tasks, [&](size_t task) {
-    double s = 0;
-    float m = 0;
-    for (size_t k = task * B, end = std::min(N, k + B); k < end; ++k) {
-      const float3 a = t.v[t.i[k].x], b = t.v[t.i[k].y], c = t.v[t.i[k].z];
-      const float ex = std::max(a.x, std::max(b.x, c.x)) - std::min(a.x, std::min(b.x, c.x));
-      const float ey = std::max(a.y, std::max(b.y, c.y)) - std::min(a.y, std::min(b.y, c.y));
-      const float ez = std::max(a.z, std::max(b.z, c.z)) - std::min(a.z, std::min(b.z, c.z));
-      const float e = std::max(ex, std::max(ey, ez));
-      const float ux = b.x - a.x, uy = b.y - a.y, uz = b.z - a.z, wx = c.x - a.x, wy = c.y - a.y, wz = c.z - a.z;
-      const float nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
-      const float p = std::cbrt(e * e * std::max(0.f, ex * ey + ey * ez + ez * ex - 0.5f * std::sqrt(nx * nx + ny * ny + nz * nz)));
-      s += p;
-      m = std::max(m, p);
+    double sum = 0;
+    for (size_t j = task * B, end = std::min(nB, j + B); j < end; ++j) {
+      float3 lo, hi;
+      const float empty = box(j * step, lo, hi);
+      if (!(empty > 0.f)) continue;
+      size_t n = 0;
+      for (size_t k = 0; k < nP; ++k)
+        n += pt[k].x >= lo.x && pt[k].x <= hi.x && pt[k].y >= lo.y && pt[k].y <= hi.y && pt[k].z >= lo.z && pt[k].z <= hi.z;
+      sum += double(n) * empty;
     }
-    sum[task] = s;
-    top[task] = m;
+    in[task] = sum;
   });
-  double s = 0, m = 0;
-  for (size_t k = 0; k < tasks; ++k) { s += sum[k]; m = std::max(m, double(top[k])); }
-  return m * double(N) * kBvhSplit > 0.9 * s;
+  double sum = 0;
+  for (double v : in) sum += v;
+  return sum * double(step) / double(nP);
 }
 
 bool bvh_build(const Tris& t, const std::vector<Slot>& slots, bool slotted, std::vector<float4>& blob, std::string& err) {
@@ -112,7 +129,8 @@ bool bvh_build(const Tris& t, const std::vector<Slot>& slots, bool slotted, std:
 #else
 #define BVH_STATS(...)
 #endif
-  bool split = bvh_splits(slots) && thin(t);
+  const double empty = bvh_splits(slots) ? empty_boxes(t) : 0;
+  bool split = empty >= kBvhBoxes;
   // tinybvh reads 16-byte vertices (a 12-byte stride would read past the last one)
   std::vector<tinybvh::bvhvec4> v(t.v.size());
   for (size_t k = 0; k < v.size(); ++k) v[k] = tinybvh::bvhvec4(t.v[k].x, t.v[k].y, t.v[k].z, 0.f);
@@ -121,10 +139,10 @@ bool bvh_build(const Tris& t, const std::vector<Slot>& slots, bool slotted, std:
   // ray through that box walks down to it. tinybvh's presplit (Karras & Aila 2013, section 5) cuts such triangles'
   // boxes into pieces first, the budget going by box area less triangle area: the triangle is then referenced from
   // several leaves, whole (rays test the triangle itself, as given). A bridge with its sensors on it: 69 -> 19 triangle
-  // tests a ray, the trace 1.7 x as fast, the same bits; a box soup, a city, a sphere, a room: no or 2 % more
-  // references. A ray can meet a split triangle in two leaves, at the same t: nothing to a first or a closest hit, but
-  // a translucent crossing would count twice, so a scene with a slot that transmits is built unsplit. So is one whose
-  // split tree is too deep for the stack, and one with no triangle thin enough for a second piece (thin, above).
+  // tests a ray, the trace 1.4 x as fast. A ray can meet a split triangle in two leaves, at the same t: nothing to a
+  // first or a closest hit, but a translucent crossing would count twice, so a scene with a slot that transmits is
+  // built unsplit. So is one whose split tree is too deep for the stack, and one whose points lie in few empty boxes
+  // (kBvhBoxes): there the split gains nothing, and tinybvh's pass over the triangles is serial (0.65 s at 12 M).
   using Node = tinybvh::BVH::BVHNode;
   tinybvh::BVH bvh;
   bvh.settings.presplitFactor = kBvhSplit;
@@ -218,8 +236,8 @@ bool bvh_build(const Tris& t, const std::vector<Slot>& slots, bool slotted, std:
       }
     }
     std::fprintf(stderr, "info: bvh-stats tris=%zu refs=%u nodes=%zu leaves=%zu leaf1=%zu leaf2=%zu leaf3=%zu leaf4=%zu leaf5up=%zu leafMax=%u depth=%u "
-                 "sah=%.4f outside=%zu msVerts=%.0f msBuild=%.0f msLayout=%.0f msTris=%.0f\n", N, bvh.idxCount, nNodes, leaves, hist[0], hist[1], hist[2],
-                 hist[3], hist[4], leafMax, depthMax, double(bvh.SAHCost()), outside, lapMs[0], lapMs[1], lapMs[2], lapMs[3]);
+                 "sah=%.4f emptyBoxes=%.2f outside=%zu msVerts=%.0f msBuild=%.0f msLayout=%.0f msTris=%.0f\n", N, bvh.idxCount, nNodes, leaves, hist[0], hist[1], hist[2],
+                 hist[3], hist[4], leafMax, depthMax, double(bvh.SAHCost()), empty, outside, lapMs[0], lapMs[1], lapMs[2], lapMs[3]);
   }
 #endif
   return true;

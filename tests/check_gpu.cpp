@@ -120,10 +120,9 @@ static void check_backends() {
     quad(t, f3(x, y + d, z), f3(x, y + d, z + h), f3(x + w, y + d, z + h), f3(x + w, y + d, z), sl);
     if (k < 300) { s.p.push_back(f3(x + w + 0.01, y + d / 2, z + h / 2)); s.n.push_back(f3(1, 0, 0)); }   // on the +x wall
   }
-  for (int k = 0; k < 40; ++k) {   // stay cables over the boxes: long thin triangles across the axes
-    const double x = 7.3 * k, y = 300 - 7.1 * k;
-    quad(t, f3(x, y, 35), f3(x + 0.06, y, 35), f3(x + 150.06, y + 90, 80), f3(x + 150, y + 90, 80));
-  }
+  const size_t cable0 = t.i.size();
+  for (int k = 0; k < 60; ++k)   // stay cables over the boxes, long thin triangles across the axes: the boxes lie in theirs
+    quad(t, f3(4 * k, -120, -40), f3(4 * k + 0.06, -120, -40), f3(4 * k + 60.06, 295, 250), f3(4 * k + 60, 295, 250));
   for (int i = 0; i < 48; ++i)
     for (int j = 0; j < 48; ++j) { s.p.push_back(f3(6.17 * i + 0.3, 6.17 * j + 0.2, 0)); s.n.push_back(f3(0, 0, 1)); }   // in the ground
   std::vector<float3> D;
@@ -138,7 +137,7 @@ static void check_backends() {
   std::vector<Slot> slots(2);
   slots[1].tau = 0.5f;
   std::vector<uint8_t> label(t.i.size());
-  for (size_t k = 0; k < label.size(); ++k) label[k] = uint8_t(2 + k % 3);
+  for (size_t k = 0; k < label.size(); ++k) label[k] = uint8_t(k < cable0 ? 2 + k % 3 : 5);
   std::vector<uint32_t> bitsA, bitsB;
   std::vector<uint8_t> bytesA, bytesB, clsA, clsB;
   std::vector<float> distA, distB;
@@ -172,6 +171,7 @@ static void check_backends() {
     for (size_t k = 0; k < bytesA.size(); ++k) bytesOff += std::abs(int(bytesA[k]) - int(bytesB[k])) > 1;
     for (size_t k = 0; k < clsA.size(); ++k) {
       if (clsA[k] != clsB[k]) { ++clsOff; continue; }
+      if (clsA[k] == 5) continue;   // a cable: 500 m by 60 mm, its t is as good as its barycentrics (mm to dm)
       const float da = distA[k], db = distB[k];
       if (!(da == db || std::fabs(da - db) <= 1e-5f * std::fabs(da) + 1e-3f)) ++distOff;
     }

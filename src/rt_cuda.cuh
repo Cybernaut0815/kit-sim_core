@@ -22,9 +22,12 @@
 //   tessellated sphere 30 %, a room 18 %, a box soup 9-15 %, reflected light 14 %, byte mode 5 %. A city, whose warps
 //   walk together, takes the same time at a full clock and 9 % more with the clock held at 960 MHz (where the others
 //   gain more: the sphere 43 %, the room 41 %); 3 or 8 node steps a turn before the triangle made it 12-14 % slower.
-//   Measured on an RTX 2060 and not kept: an 8-wide BVH, compressed (Ylitie et al. 2017: fewer nodes per ray, but
-//   unpacking them costs more than it saves; 39 % slower on a city of separate boxes, 1.9 x and 3.2 x slower than
-//   this loop at 3 M and 12 M triangles) or with float boxes (closest hits 2 x slower); a 64-register cap, a higher
+//   Measured on an RTX 2060 and not kept: an 8-wide BVH, compressed (Ylitie et al. 2017), twice. Without the Blocker:
+//   39 % slower on a city of separate boxes, 1.9 x and 3.2 x slower than this loop at 3 M and 12 M triangles. As a
+//   probe inside this loop, Blocker kept, a triangle or a wide node a turn: a ray's turns 42-63 % fewer, a wide
+//   node's turn as long as two to three of these; faster only where the nodes a ray fall to a third (that bridge 7-14 %,
+//   bhs.usd's day 12 %, a room 10 %), views and reflected light the same, a sphere 21 % slower, a city 35 %, the box
+//   soups 49-87 % (performance.md). Or with float boxes (closest hits 2 x slower); a 64-register cap, a higher
 //   SAH triangle cost and an fma box test (each within 3 %); a thread's 32 rays in one loop, a lane starting its next
 //   ray while the warp's others are on theirs (box soup 4.5 % faster, a city 4.5 % slower; with the Blocker no faster
 //   on the soup). In a second round, by the counter build's counts first: tinybvh's spatial splits (nodes per ray:

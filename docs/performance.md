@@ -297,9 +297,33 @@ and ray mode, the rays, nodes fetched, leaves, triangle tests and what the block
 build of a tree prints it in numbers (nodes, leaves by size, depth, SAH cost, build phases). Counts do not move with
 the GPU's temperature; the second round's steps were chosen by them and then timed.
 
-Measured and not kept: an 8-wide BVH, compressed (Ylitie, Karras & Laine 2017: a third faster on the small box soup
-before the steps above, but 39 % slower on the city, 50 % on views, and against the final loop 1.9x slower at 3 M
-triangles, 3.2x at 12 M) or with float boxes (the city 26 % slower, reflected light 2x); a 64-register cap, a higher
+Measured and not kept: an 8-wide BVH, compressed (Ylitie, Karras & Laine 2017), twice. In the first round, without
+the blocker: a third faster on the small box soup before the steps above, but 39 % slower on the city, 50 % on views,
+and against the final loop 1.9x slower at 3 M triangles, 3.2x at 12 M. In the fourth round as a probe inside the
+final tracer, blocker and step loop kept (tinybvh's 80-byte nodes over the same tree, leaves of three triangles; a
+turn tests one triangle or unpacks one node and tests its 8 boxes without a branch): a ray takes 42-63 % fewer turns
+on every hard case, and by the times below a wide node's turn costs as much as two to three of the two-wide ones.
+So it gains where a ray's node count falls to a third and loses elsewhere:
+
+| case | turns a ray (nodes + triangle tests) | CUDA time |
+|---|---|---|
+| the bridge / turned 45 degrees | 52.4 -> 30.2 / 43.2 -> 22.9 | -7 % / -14 % |
+| bhs.usd, a June day (`S1`) | 24.2 -> 10.5 | -12.5 % |
+| the closed room | 15.0 -> 5.5 | -10 % |
+| views, 1 M / 10 M triangles | 26.3 -> 13.3 / 28.2 -> 13.9 | the same / -5 % |
+| reflected light | 44.5 -> 24.9 | the same |
+| the tessellated sphere | 23.0 -> 10.1 | +21 % |
+| the city | 8.9 -> 4.7 | +35 % |
+| byte mode | 1.32 -> 0.73 | +41 % |
+| the box soups, 0.3 M / 3 M triangles | 0.94 -> 0.60 / 1.37 -> 1.22 | +49 % / +87 % |
+
+The soups lose most: the blocker answers nearly all their rays whatever the tree is, and the walks left are short.
+bhs.usd's scene takes 928 MB instead of 1266 and its host build 2.9 s longer (tinybvh's conversion runs on one core;
+the host's peak 5.1 GB for 4.3), so a CLI run of that day takes 2 s more as a whole. The results are the two-wide
+tree's (the bit and byte dumps of ten cases; 2 of the 47 goldens differ, both with sensors on a box's vertices). A
+second tree format with its own kernels was to bring 15 % on two hard cases, and a rule known at build time for the
+scenes that get it: not met, not built. Also not kept: an 8-wide BVH with float boxes (the city 26 % slower,
+reflected light 2x); a 64-register cap, a higher
 SAH triangle cost, an fma box test (each within 3 %); a thread's 32 rays in one loop, a lane starting its next ray
 while the warp's others are still on theirs (the soup 4.5 % faster, the city 4.5 % slower; with the blocker no gain on
 the soup); the blocker as a whole leaf (the city 6 % slower) or given up after two failures in a row (the soup kept 18

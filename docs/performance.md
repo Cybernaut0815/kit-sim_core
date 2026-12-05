@@ -172,8 +172,33 @@ What the traversal owes its speed to, each measured on the cases above against t
 
 - **The nearer child first, also for first hits.** A sensor among overlapping geometry finds its occluder close by:
   the box soup 40 % faster, byte mode 35 %, the city unchanged.
-- **Inner nodes until every ray of the warp is at a leaf, then the triangles** (the while-while loop of Aila & Laine
-  2009): 8-17 % on visibility and views, nothing on reflected light.
+- **One loop, a step a turn.** A ray's walk takes one step per turn of a single loop, an inner node or the next
+  triangle of its leaf, so no ray of a warp waits for another's way down or for another's leaf. The first two rounds
+  ran the while-while loop of Aila & Laine 2009 (inner nodes until every ray of the warp is at a leaf, then the
+  leaves), which had gained 8-17 % on visibility and views against leaves walked whole as they came. It makes a ray at
+  a leaf of two triangles wait for the largest leaf in its warp, and the third round's model has leaves of 208 (the
+  bridge, below). CUDA time against while-while in the same session: the bridge 32 % less, the tessellated sphere
+  30 %, the closed room 18 %, the box soup 15 % (0.3 M triangles) and 9 % (3 M), reflected light 14 %, byte mode 5 %,
+  the city 2 %.
+- **Thin triangles split before the build.** A long thin triangle across the axes has a box thousands of times its
+  size, and every ray through that box walks down to it. tinybvh's presplit (Karras & Aila 2013, section 5) cuts such
+  triangles' boxes into pieces before the build, at most 30 % more references, handed out by box area less triangle
+  area; a split triangle is referenced from several leaves and tested whole, as given. The bridge: 15 % more
+  references, 69 -> 19 triangle tests a ray, 31 % less time on top of the step loop; turned 45 degrees about the
+  vertical, 33 -> 12. The split is not free: tinybvh's pass over the triangles is serial (0.65 s at 12.6 M, split or
+  not), and the building model below took 14 % more references and memory, built 1.5 s longer and traced no faster
+  (its rays end on the next wall). So bvh.cpp first measures, on all cores (under 50 ms at 17 M), how many empty boxes
+  a point of the model lies in: the middles of 256 triangles' boxes against the boxes of up to 2^18 triangles, a box
+  counted by the share of its surface that is none of its triangle's. That is the number of triangle tests a ray
+  leaving a sensor there cannot avoid in the tree as built, and a split can save: 25 on the bridge, 14 turned, 3.1 in
+  the building, 0.7 in the sphere, 0.3 in the room, 0 in the box soups and the city (a triangle along the axes has a
+  box as flat as itself). The split runs from 8 up; every other scene here keeps its tree, bit for bit. The points
+  are the model's own, as sensors on its faces are: a scene whose sensors sit in a small part of it is judged by the
+  whole. A ray can meet a split triangle in two leaves, at the same t: nothing to a first or a closest hit, but a
+  translucent crossing would count twice, so a scene with a slot that transmits is built unsplit. With any split the
+  boxes grow by 2^-20 of the scene's largest coordinate, since the pieces' corners are rounded (2^-23 of it) and a ray
+  that meets a triangle must enter a leaf that holds it (on the bridge 6 of 64 M rays end otherwise than in the
+  unsplit tree, all grazing an edge).
 - **The ray mode fixed per call** (first hit or closest, known where the ray is cast): each kernel compiles the one
   loop it needs.
 - **The blocker.** A thread's 32 rays are neighbouring directions from one point, which a near or large occluder
@@ -247,7 +272,23 @@ sphere, 4 % more nodes for 26 % fewer triangle tests); a closest-hit ray skippin
 (0.3-3.6 % of its fetches); a second remembered blocker (the one before would have blocked 0-8 % of the walks after a
 miss); box reciprocals and barycentrics computed only where used (2.6 % at most); the launch grid transposed, all
 direction words of a sensor block before the next block (with 8 words to a thread: the soup 10 % faster, the sphere
-4.6 % slower); launches aimed at 600 ms instead of 150 (no change). Not tried: a launch per direction word with the
+4.6 % slower); launches aimed at 600 ms instead of 150 (no change). In the third round, on the bridge (47 nodes and
+92 triangle tests a walk before it): a direction word's 32 suns through the tree as one fan, each box tested once
+against the bounds of all of them and only leaves per ray (the suns of one hour on 32 days span 12 degrees: 356 leaf
+boxes a ray instead of 6, 7 times slower); a word's rays sharing each node fetch behind a mask per ray (4.8 times fewer
+fetches, 20-35 % slower); a sensor's rays started from a list of what hangs off the boxes that hold its origin, less
+what lies behind its plane or off the word's directions (node visits a walk 47 -> 20 and no faster: a warp's 32
+neighbouring sensors go down those boxes together, one cached fetch a step and no lane waiting; with a box copy per
+entry and thread 31 % slower); a leaf's triangles loaded two or four at a time (91 / 121 registers; 6 % faster with
+split triangles, else 5 % / 20 % slower). A node of twice the bytes cost 6-18 %: the time does not hang on the tree's
+size in memory, nor on the count of instructions (the list above saved a third of them), but on how long a warp's
+slowest lane keeps the others waiting. Yet a thread that starts its next ray the moment one ends (persistent threads:
+a block's threads take a sensor's word pairs off a shared counter) gave the same bits 3.7 times slower, and 1.6 times
+slower when the idle lanes only take new rays every 8 or 24 steps (the box soups 1-6 % slower): the lanes of a warp
+are then on different directions, and what they shared going down the tree together is gone. A leaf's first triangle
+tested in the turn that reaches the leaf: no change. Spatial splits while building, the binned builder and both
+together: the bridge's rays visit 36-38 nodes and test 22-26 triangles each in every one of these trees, and take the
+same time. Not tried: a launch per direction word with the
 blocker kept per sensor between launches (every word would start with a guess, with one word's directions in flight),
 a GPU builder for the build time, the stack in shared memory.
 
@@ -273,6 +314,24 @@ and the whole case 220 s for 105 s (OptiX 3.8 s). Byte mode with rays that end (
 less time by the same order (0.3 M triangles; with the whole round 63-67 %, the table above). Not done: launching the
 words of like suns together, for more sensors at a time.
 
+**A model with its sensors on it.** A cable-stayed bridge (194,938 triangles, its 128,908 faces the sensors, 408 m
+long; two months of hourly suns and the sky, 138 M rays of which 64 M leave the sensors' hemispheres) is the opposite
+of the bench: no large occluder, so the blocker answers a quarter of the rays, and the others walk a tree whose boxes
+overlap all along the deck. Its stay cables (60 mm thick, up to 86 m long, 32 triangles each) and deck strips are
+0.2 % of the triangles and half of all box area. Trace time on the RTX 2060 at 78-84 C, back to back:
+
+| | trace | CUDA time / OptiX time |
+|---|---|---|
+| OptiX | 0.12-0.13 s | |
+| CUDA, the second round's tracer | 1.07-1.15 s | 8.4 |
+| the step loop | 0.75-0.76 s | 5.9 |
+| the step loop and split triangles | 0.52 s | 4.1 |
+
+Per walk the second round's tracer fetched 47 nodes and tested 92 triangles; 27 of the nodes hold the ray's own origin
+(a sensor on the model lies 29 levels deep), the same ones for a warp's 32 neighbours. What is left after the split,
+20 nodes off that way and 25 triangles a walk, each ray on its own, is what OptiX's hardware does 4 times as fast:
+59 % of the rays that leave a sensor's hemisphere end in the sky, and such a ray has to pass every box on its way.
+
 **A building model.** bhs.usd (interiors, 17.2 M triangles, its faces the sensors in the mesh's order; `big.py`) is
 the hardest scene here for the CUDA backend, and the second round moved only its suns. Trace time OptiX / CUDA, with
 each run's mean clock, since runs of that length seldom meet the same one; the first round's tracer ran back to back
@@ -286,7 +345,9 @@ with the final one where its clock is like it:
 | a June day and one bounce at 256 paths (`B1`): the day + the reflected light | 3.1 + 16.9 s at 1070 MHz | 40.5 + 369 s at 440 MHz | no like clocks | 163 + 1367 s at 320 MHz |
 
 A day's rays are nearly all sky rays from interior faces, each ending on a small triangle close by: the closed shells'
-case with a deeper tree, and the suns' order does nothing for them (no change within the runs' spread). A year is
+case with a deeper tree, and the suns' order does nothing for them (no change within the runs' spread). Nor does the
+third round: the step loop traced the June day in 14.4 s at 1020 MHz and 15.3 s at 890 MHz, the second round's tracer
+back to back in 14.7 s at 920 MHz and 15.0 s at 900 MHz, OptiX in 3.5 s at 890 MHz. A year is
 94 % sun rays and took half the first round's time. The reflected light ran with the GPU at 92 C and the clock held
 down for all of its six minutes (OptiX's 20 s ended before the driver stepped in), so its ratio is not one of the
 tracers, and neither is its gain on the first round's run, which was held down further.

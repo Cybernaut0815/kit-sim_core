@@ -42,6 +42,10 @@
 //   cached fetch a step and no lane waiting; with a box copy per entry and thread 31 % slower); a leaf's triangles
 //   loaded two / four at a time (91 / 121 registers; +6 % with split triangles, else 5 % / 20 % slower). A node of
 //   twice the bytes cost 6-18 %: the tree's size in memory is not what the time hangs on.
+//   A thread starting its next ray the moment one ends (persistent threads: a block's threads take a sensor's word
+//   pairs off a shared counter): the same bits 3.7 x slower, and 1.6 x slower with the idle lanes refilled every 8 or
+//   24 steps (box soups 1-6 % slower); the lanes of a warp are then on different directions and no longer go down
+//   the tree together. A leaf's first triangle in the turn that reaches the leaf: no change.
 // - first-hit rays test the triangle that blocked the thread's ray before, first (Blocker, rt::trace).
 #include "bvh.h"
 
